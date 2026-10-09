@@ -1,0 +1,22 @@
+[package]
+name = "grid-proxy"
+description = "Find a VOMS grid proxy, read its X.509 facts and VOMS attributes, and say what state it is in"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustls.workspace = true
+rustls-pemfile.workspace = true
+serde.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+serde_json.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
