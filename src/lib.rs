@@ -1,12 +1,13 @@
-//! Find the grid proxy a user already has on this machine and say what state it is in.
+//! Find the grid proxy a user has on this machine and say what state it is in, or make one
+//! from the user's certificate (`user`, `make`).
 //!
 //! Lifted from ReNorm `engine/src/proxy.rs` and `proxy/der.rs` at commit c0aa60b (sagitta carried
 //! a verbatim copy of `der.rs`); `utc` was inlined from ReNorm `press.rs`.
 //!
-//! A proxy is made outside the app, by `voms-proxy-init` or a similar tool. The search follows
-//! what those tools do: the path chosen in Settings, then the `X509_USER_PROXY` variable, then
-//! `/tmp/x509up_u<user id>`. Nothing of XRootD, Globus, or VOMS was read into this code or
-//! copied; the order and the file's layout are from their documentation and from RFC 3820.
+//! The search follows what `voms-proxy-init` and similar tools do: a path the program was
+//! given, then the `X509_USER_PROXY` variable, then `/tmp/x509up_u<user id>`. Nothing of XRootD,
+//! Globus, or VOMS was read into this code or copied; the order and the file's layout are from
+//! their documentation and from RFC 3820.
 //! Documentation: <https://www.rfc-editor.org/rfc/rfc3820>;
 //! <https://italiangrid.github.io/voms/documentation/voms-clients-guide/3.0.3/>;
 //! <https://www.ogf.org/documents/GFD.182.pdf>
@@ -16,6 +17,9 @@
 //! checked, since a storage decides for itself; there is no usual place on Windows.
 
 pub mod der;
+pub mod make;
+pub mod pem;
+pub mod user;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Serialize;
@@ -143,10 +147,15 @@ pub struct Status {
     pub organisation: Option<String>,
     /// When the VOMS attributes stop being valid, as UTC text.
     pub attributes_expire: Option<String>,
+    /// Seconds until then.
+    pub attributes_left: Option<i64>,
     /// Something that works but that other grid tools would refuse.
     pub warning: Option<String>,
-    /// One sentence saying what the state means and what to do about it.
+    /// One sentence saying what the state means.
     pub message: String,
+    /// Whether a new proxy is what it needs: there is none, it expired, or its VOMS attributes
+    /// did. The program says how to make one.
+    pub renew: bool,
 }
 
 impl Status {
@@ -160,6 +169,15 @@ impl Status {
 pub struct Loaded {
     pub chain: Vec<CertificateDer<'static>>,
     pub key: PrivateKeyDer<'static>,
+}
+
+/// Overwrite bytes that held a secret, in a way the compiler does not remove.
+pub fn wipe(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: byte is a valid, aligned and exclusive reference to one u8.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Seconds since 1970 as UTC text to the second.
@@ -274,11 +292,10 @@ pub fn examine(credentials: &Credentials, now: i64) -> (Status, Option<Loaded>) 
         tried: credentials.tried.clone(),
         ..Status::default()
     };
-    let renew = "make a new one with voms-proxy-init outside this app";
     let Some(path) = credentials.proxy.as_deref() else {
         status.state = "none";
-        status.message =
-            format!("No grid proxy was found; {renew}, or choose its file in Settings");
+        status.message = "No grid proxy was found".into();
+        status.renew = true;
         return (status, None);
     };
     let fail = |mut status: Status, state: &'static str, what: String| {
@@ -289,7 +306,8 @@ pub fn examine(credentials: &Credentials, now: i64) -> (Status, Option<Loaded>) 
     match std::fs::symlink_metadata(path) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return fail(status, "missing", "does not exist".into())
+            status.renew = true;
+            return fail(status, "missing", "does not exist".into());
         }
         Err(error) => {
             let what = format!("could not be reached ({})", error.kind());
@@ -326,9 +344,10 @@ pub fn examine(credentials: &Credentials, now: i64) -> (Status, Option<Loaded>) 
     let attributes = read.iter().find_map(|held| held.attributes.as_ref());
     status.organisation = attributes.map(|held| held.organisation.clone());
     status.attributes_expire = attributes.map(|held| utc(held.not_after));
+    status.attributes_left = attributes.map(|held| held.not_after - now);
     if now >= ends {
-        let what = format!("expired at {}; {renew}", utc(ends));
-        return fail(status, "expired", what);
+        status.renew = true;
+        return fail(status, "expired", format!("expired at {}", utc(ends)));
     }
     if now < begins {
         let what = format!(
@@ -343,7 +362,7 @@ pub fn examine(credentials: &Credentials, now: i64) -> (Status, Option<Loaded>) 
         let ended = (now >= held.not_after).then(|| {
             format!(
                 "The proxy's VOMS attributes for {} expired at {until}; storage that asks for \
-                 them will refuse it. To renew them, {renew}",
+                 them will refuse it",
                 held.organisation
             )
         });
@@ -354,6 +373,7 @@ pub fn examine(credentials: &Credentials, now: i64) -> (Status, Option<Loaded>) 
         let short = (now < held.not_after && held.not_after < ends).then(|| {
             format!("The proxy's VOMS attributes end at {until}, before the proxy itself does")
         });
+        status.renew = ended.is_some();
         let said = [status.warning.take(), ended, early, short];
         let said: Vec<String> = said.into_iter().flatten().collect();
         status.warning = (!said.is_empty()).then(|| said.join(". "));

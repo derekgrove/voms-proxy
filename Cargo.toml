@@ -1,6 +1,6 @@
 [package]
 name = "grid-proxy"
-description = "Find a VOMS grid proxy, read its X.509 facts and VOMS attributes, and say what state it is in"
+description = "Find, examine and make VOMS grid proxies: read the user certificate (PEM or .p12) and build an RFC 3820 proxy"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,12 @@ publish.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
 serde.workspace = true
+ring.workspace = true
+rsa.workspace = true
+rand_core.workspace = true
+des.workspace = true
+aes.workspace = true
+cbc.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

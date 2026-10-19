@@ -42,15 +42,15 @@ pub struct Attributes {
     pub not_after: i64,
 }
 
-const SEQUENCE: u8 = 0x30;
-const SET: u8 = 0x31;
-const OBJECT: u8 = 0x06;
-const INTEGER: u8 = 0x02;
-const OCTETS: u8 = 0x04;
-const BOOLEAN: u8 = 0x01;
-const GENERALIZED_TIME: u8 = 0x18;
+pub(crate) const SEQUENCE: u8 = 0x30;
+pub(crate) const SET: u8 = 0x31;
+pub(crate) const OBJECT: u8 = 0x06;
+pub(crate) const INTEGER: u8 = 0x02;
+pub(crate) const OCTETS: u8 = 0x04;
+pub(crate) const BOOLEAN: u8 = 0x01;
+pub(crate) const GENERALIZED_TIME: u8 = 0x18;
 /// The extension holding VOMS attribute certificates: 1.3.6.1.4.1.8005.100.100.5.
-const VOMS: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xbe, 0x45, 0x64, 0x64, 0x05];
+pub(crate) const VOMS: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xbe, 0x45, 0x64, 0x64, 0x05];
 /// The attribute holding a VOMS member's groups and roles: 1.3.6.1.4.1.8005.100.100.4.
 const NAMES: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xbe, 0x45, 0x64, 0x64, 0x04];
 /// The longest organisation name and attribute shown, and the most attributes kept.
@@ -58,13 +58,13 @@ const LONGEST_ORGANISATION: usize = 128;
 const LONGEST_NAME: usize = 512;
 const MOST_NAMES: usize = 256;
 /// The proxy extension of RFC 3820, and the one of the draft before it.
-const PROXY: [&[u8]; 2] = [
+pub(crate) const PROXY: [&[u8]; 2] = [
     &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x0e],
     &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x9b, 0x50, 0x01, 0x81, 0x5e],
 ];
 
 /// Split the first value off some bytes: its tag, its contents, and what follows it.
-fn item(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+pub(crate) fn item(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (&tag, rest) = bytes.split_first()?;
     let (&first, rest) = rest.split_first()?;
     let (length, rest) = if first < 0x80 {
@@ -88,7 +88,7 @@ fn item(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 }
 
 /// Take the next value when it has the tag wanted.
-fn expect(bytes: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
+pub(crate) fn expect(bytes: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
     let (found, contents, rest) = item(bytes)?;
     (found == tag).then_some((contents, rest))
 }
@@ -172,7 +172,7 @@ fn days(year: i64, month: i64, day: i64) -> i64 {
 }
 
 /// Read a time written as `YYMMDDHHMMSSZ` or `YYYYMMDDHHMMSSZ`, as seconds since 1970.
-fn time(tag: u8, contents: &[u8]) -> Option<i64> {
+pub(crate) fn time(tag: u8, contents: &[u8]) -> Option<i64> {
     let digits = contents.strip_suffix(b"Z")?;
     if !digits.iter().all(u8::is_ascii_digit) {
         return None;
@@ -332,6 +332,97 @@ pub fn read(der: &[u8]) -> Option<Certificate> {
         proxy: legacy || extensions.iter().any(|(oid, _)| PROXY.contains(oid)),
         attributes: held.and_then(|(_, after)| attributes(after)),
         subject,
+    })
+}
+
+/// Whether some bytes are exactly one SEQUENCE.
+pub fn whole(bytes: &[u8]) -> bool {
+    matches!(item(bytes), Some((SEQUENCE, _, [])))
+}
+
+/// Write one value: its tag, its length, and its contents.
+pub(crate) fn wrap(tag: u8, contents: &[u8]) -> Vec<u8> {
+    let length = contents.len().to_be_bytes();
+    let digits = &length[length.iter().position(|&b| b != 0).unwrap_or(length.len())..];
+    let mut out = vec![tag];
+    match contents.len() {
+        0..0x80 => out.push(contents.len() as u8),
+        _ => {
+            out.push(0x80 | digits.len() as u8);
+            out.extend(digits);
+        }
+    }
+    out.extend(contents);
+    out
+}
+
+/// What a proxy is made from in the certificate it is made from, as the certificate holds it.
+pub(crate) struct Parts<'a> {
+    /// The subject, its tag and length included.
+    pub subject: &'a [u8],
+    pub not_after: i64,
+    /// The public key: the contents of the key's bit string (for RSA, an RSAPublicKey).
+    pub public: &'a [u8],
+    /// The contents of the signature algorithm's identifier.
+    pub algorithm: &'a [u8],
+    /// The first byte of the key usage bits, when the certificate states them.
+    pub uses: Option<u8>,
+}
+
+/// The identifier of an RSA key, rsaEncryption with no parameters.
+pub(crate) fn rsa() -> Vec<u8> {
+    const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+    wrap(SEQUENCE, &[wrap(OBJECT, RSA), vec![0x05, 0]].concat())
+}
+
+/// The key usage extension, 2.5.29.15.
+pub(crate) const KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
+
+/// The first byte of a key usage extension's bits, from what follows its name.
+fn uses(after: &[u8]) -> Option<u8> {
+    let after = match item(after) {
+        Some((BOOLEAN, _, rest)) => rest,
+        _ => after,
+    };
+    let (value, _) = expect(after, OCTETS)?;
+    let (bits, _) = expect(value, 0x03)?;
+    Some(bits.get(1).copied().unwrap_or(0))
+}
+
+/// Read the parts a proxy is made from out of a certificate's DER bytes.
+pub(crate) fn parts(der: &[u8]) -> Option<Parts<'_>> {
+    let (certificate, _) = expect(der, SEQUENCE)?;
+    let (mut fields, _) = expect(certificate, SEQUENCE)?;
+    if let Some((0xa0, _, rest)) = item(fields) {
+        fields = rest;
+    }
+    let (_, _, fields) = item(fields)?;
+    let (algorithm, fields) = expect(fields, SEQUENCE)?;
+    let (algorithm, _) = expect(algorithm, OBJECT)?;
+    let (_, fields) = expect(fields, SEQUENCE)?;
+    let (validity, fields) = expect(fields, SEQUENCE)?;
+    let (_, after) = expect(fields, SEQUENCE)?;
+    let subject = &fields[..fields.len() - after.len()];
+    let (_, _, validity) = item(validity)?;
+    let (tag, until, _) = item(validity)?;
+    let (key, _) = expect(after, SEQUENCE)?;
+    let (_, key) = expect(key, SEQUENCE)?;
+    let (bits, _) = expect(key, 0x03)?;
+    let (0, public) = bits.split_first()? else {
+        return None;
+    };
+    let not_after = time(tag, until)?;
+    let held = extensions(after);
+    let uses = held
+        .iter()
+        .find(|(oid, _)| *oid == KEY_USAGE)
+        .and_then(|(_, after)| uses(after));
+    Some(Parts {
+        subject,
+        not_after,
+        public,
+        algorithm,
+        uses,
     })
 }
 

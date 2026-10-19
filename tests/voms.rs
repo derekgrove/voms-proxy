@@ -239,7 +239,7 @@ fn attributes_that_have_ended_are_warned_of_and_the_proxy_stays_valid() {
     let warning = status.warning.unwrap();
     assert!(warning.contains("VOMS attributes for cms expired at"));
     assert!(warning.contains(&written(until)));
-    assert!(warning.contains("voms-proxy-init"));
+    assert!(status.renew, "a new proxy brings new attributes");
     assert!(status.seconds_left.unwrap() > 11 * 3600);
 }
 
