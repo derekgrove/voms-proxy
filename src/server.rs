@@ -5,7 +5,7 @@
 //! Checked against CMS's server on 2026-10-19 (port 443; the old port 15000 does not answer).
 //! Documentation: <https://indigo-iam.github.io/v/current/docs/reference/configuration/voms-aa/>
 
-use grid_proxy::Loaded;
+use crate::Loaded;
 
 /// The VOMS server of each organisation known here.
 pub const SERVERS: &[(&str, &str)] = &[("cms", "voms-cms-auth.cern.ch")];
@@ -21,7 +21,7 @@ fn between<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
 pub fn read_answer(text: &str) -> Result<Vec<u8>, String> {
     if let Some(ac) = between(text, "ac") {
         let ac = ac.replace("&#13;", "").replace("&#10;", "");
-        let ac = grid_proxy::pem::decode(&ac).filter(|ac| grid_proxy::der::whole(ac));
+        let ac = crate::pem::decode(&ac).filter(|ac| crate::der::whole(ac));
         return ac.ok_or_else(|| "its attribute certificate could not be read".into());
     }
     let said = between(text, "message").or_else(|| between(text, "code"));

@@ -6,10 +6,10 @@
 //! hand in the layout of RFC 5755 section 4.1 and GFD-I.182 section 4.1, and is not signed:
 //! the reader shows what a proxy states and decides nothing by it.
 
-use grid_proxy::{self as proxy, Credentials, Places, Status};
 use rcgen::{CertificateParams, CustomExtension, DnType, IsCa, Issuer, KeyPair};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use voms_proxy::{self as proxy, Credentials, Places, Status};
 
 /// The proxy extension of RFC 3820, and contents that say the proxy inherits every right.
 const PROXY_EXTENSION: [u64; 9] = [1, 3, 6, 1, 5, 5, 7, 1, 14];

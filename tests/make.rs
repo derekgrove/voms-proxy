@@ -5,12 +5,12 @@
 //! Every certificate and key is made when a test runs (rcgen, rsa, and the `openssl` command
 //! when it is installed); none is committed, and none is a real user's.
 
-use grid_proxy::user::{Source, User};
-use grid_proxy::{der, make, Credentials, Places};
 use rcgen::{CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use rsa::pkcs8::EncodePrivateKey;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use voms_proxy::user::{Source, User};
+use voms_proxy::{der, make, Credentials, Places};
 
 /// A folder of this test's own that is removed when the test ends.
 struct Scratch(PathBuf);
@@ -18,7 +18,7 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new(name: &str) -> Self {
         let folder =
-            std::env::temp_dir().join(format!("grid-proxy-make-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("voms-proxy-make-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         Self(folder)
@@ -53,7 +53,7 @@ fn user() -> (String, String) {
     authority.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let issuer = Issuer::new(authority, authority_key);
     let rsa = rsa::RsaPrivateKey::new(&mut rand_core::OsRng, 2048).unwrap();
-    let key = grid_proxy::pem::block("PRIVATE KEY", rsa.to_pkcs8_der().unwrap().as_bytes());
+    let key = voms_proxy::pem::block("PRIVATE KEY", rsa.to_pkcs8_der().unwrap().as_bytes());
     let pair = KeyPair::from_pem(&key).unwrap();
     let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
     params
@@ -99,7 +99,7 @@ fn attributes() -> Vec<u8> {
 
 /// Make a proxy from what was read, write it, and check what a status and a verifier say of it.
 fn proxy_works(user: &User, scratch: &Scratch) {
-    let now = grid_proxy::now();
+    let now = voms_proxy::now();
     let made = make::proxy(user, Some(&attributes()), now, 12 * 3600).unwrap();
     let path = scratch.0.join("x509up_test");
     make::write(&path, &made.text).unwrap();
@@ -114,7 +114,7 @@ fn proxy_works(user: &User, scratch: &Scratch) {
         None,
         &Places::default(),
     );
-    let (status, loaded) = grid_proxy::examine(&credentials, now);
+    let (status, loaded) = voms_proxy::examine(&credentials, now);
     assert_eq!(status.state, "valid", "{}", status.message);
     assert_eq!(status.identity.as_deref(), Some("/CN=Someone Testing"));
     assert_eq!(status.organisation.as_deref(), Some("cms"));
@@ -365,7 +365,7 @@ fn the_proxy_uses_its_key_for_no_more_than_the_user_may() {
     authority.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let issuer = Issuer::new(authority, authority_key);
     let rsa = rsa::RsaPrivateKey::new(&mut rand_core::OsRng, 2048).unwrap();
-    let key = grid_proxy::pem::block("PRIVATE KEY", rsa.to_pkcs8_der().unwrap().as_bytes());
+    let key = voms_proxy::pem::block("PRIVATE KEY", rsa.to_pkcs8_der().unwrap().as_bytes());
     let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
     params
         .distinguished_name
@@ -381,14 +381,14 @@ fn the_proxy_uses_its_key_for_no_more_than_the_user_may() {
         certificate: scratch.private("usercert.pem", certificate.pem().as_bytes()),
         key: scratch.private("userkey.pem", key.as_bytes()),
     };
-    let made = make::proxy(&source.read("").unwrap(), None, grid_proxy::now(), 3600).unwrap();
-    let proxy = grid_proxy::pem::blocks(&made.text).remove(0);
+    let made = make::proxy(&source.read("").unwrap(), None, voms_proxy::now(), 3600).unwrap();
+    let proxy = voms_proxy::pem::blocks(&made.text).remove(0);
     // Key usage, critical, digital signature alone: 7 unused bits of 0x80.
     let wanted = [
         0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80,
     ];
     assert!(proxy.der.windows(wanted.len()).any(|w| w == wanted));
-    assert!(make::proxy(&source.read("").unwrap(), None, grid_proxy::now(), 0).is_err());
+    assert!(make::proxy(&source.read("").unwrap(), None, voms_proxy::now(), 0).is_err());
 }
 
 #[test]

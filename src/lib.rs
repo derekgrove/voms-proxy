@@ -19,9 +19,10 @@
 pub mod der;
 pub mod make;
 pub mod pem;
+pub mod server;
 pub mod user;
 
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::CertificateDer;
 use serde::Serialize;
 use std::path::Path;
 
@@ -36,7 +37,7 @@ pub struct Credentials {
     pub tried: Vec<String>,
     /// A folder of extra certificate authorities to trust, as `X509_CERT_DIR` names it.
     pub authorities: Option<String>,
-    /// The experiment chosen in Settings, in lower case; the proxy's own when none is chosen.
+    /// The experiment the program chose, in lower case; the proxy's own when none is chosen.
     pub experiment: Option<String>,
 }
 
@@ -79,7 +80,7 @@ impl Places {
 }
 
 impl Credentials {
-    /// Take the paths chosen in Settings, or else what this machine offers.
+    /// Take the paths the program chose, or else what this machine offers.
     pub fn chosen(proxy: Option<String>, authorities: Option<String>) -> Self {
         Self::found(proxy, authorities, &Places::here())
     }
@@ -91,7 +92,7 @@ impl Credentials {
         self
     }
 
-    /// Choose each path by rule: Settings first, then the variable, then the usual place when
+    /// Choose each path by rule: the program's choice (`settings`) first, then the variable, then the usual place when
     /// something is there. A path that was named is kept even when nothing is there, so that
     /// its absence is reported instead of another file being used without a word.
     pub fn found(proxy: Option<String>, authorities: Option<String>, places: &Places) -> Self {
@@ -165,11 +166,9 @@ impl Status {
     }
 }
 
-/// A proxy that can be presented: its certificates in the file's order, and its key.
-pub struct Loaded {
-    pub chain: Vec<CertificateDer<'static>>,
-    pub key: PrivateKeyDer<'static>,
-}
+/// A proxy that can be presented: its certificates in the file's order, and its key. It is
+/// `grid-trust`'s type, so a loaded proxy goes straight to [`grid_trust::client_config`].
+pub use grid_trust::Loaded;
 
 /// Overwrite bytes that held a secret, in a way the compiler does not remove.
 pub fn wipe(bytes: &mut [u8]) {
@@ -268,7 +267,7 @@ pub fn load(path: &str) -> Result<Loaded, (&'static str, String)> {
     let ring = rustls::crypto::ring::default_provider();
     if ring.key_provider.load_private_key(key.clone_key()).is_err() {
         let what =
-            "holds a private key of a kind this app cannot use (an RSA key needs 2048 bits or more)";
+            "holds a private key of a kind that cannot be used (an RSA key needs 2048 bits or more)";
         return Err(("noKey", what.into()));
     }
     Ok(Loaded { chain, key })
@@ -400,3 +399,8 @@ pub fn organisation(credentials: &Credentials) -> Option<String> {
     let status = status(credentials);
     status.usable().then_some(status.organisation).flatten()
 }
+
+/// The README's examples, compiled and run as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;

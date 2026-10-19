@@ -1,17 +1,21 @@
 [package]
-name = "grid-proxy"
-description = "Find, examine and make VOMS grid proxies: read the user certificate (PEM or .p12) and build an RFC 3820 proxy"
-version.workspace = true
+name = "voms-proxy"
+version = "0.1.0"
+description = "Find, examine and make VOMS grid proxies: read the user certificate (PEM or .p12), ask a VOMS server for attributes, and build an RFC 3820 proxy"
+keywords = ["voms", "grid", "x509", "proxy", "wlcg"]
+categories = ["science", "authentication", "cryptography"]
+readme = "README.md"
+authors.workspace = true
+repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-authors.workspace = true
-repository.workspace = true
-publish.workspace = true
 
 [dependencies]
+grid-trust.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
+ureq.workspace = true
 serde.workspace = true
 ring.workspace = true
 rsa.workspace = true
