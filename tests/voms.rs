@@ -31,7 +31,7 @@ impl Scratch {
     /// Make an empty folder under the system's temporary directory.
     fn new(name: &str) -> Self {
         let folder =
-            std::env::temp_dir().join(format!("renorm-voms-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("voms-proxy-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         Self(folder)
@@ -141,7 +141,7 @@ fn status(name: &str, extension: Option<Vec<u8>>) -> Status {
     let authority_key = KeyPair::generate().unwrap();
     let mut authority = CertificateParams::default();
     authority.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let common = format!("ReNorm test authority {name}");
+    let common = format!("voms-proxy test authority {name}");
     authority
         .distinguished_name
         .push(DnType::CommonName, common);
@@ -150,7 +150,7 @@ fn status(name: &str, extension: Option<Vec<u8>>) -> Status {
     let mut user = CertificateParams::default();
     user.distinguished_name = rcgen::DistinguishedName::new();
     user.distinguished_name
-        .push(DnType::OrganizationName, "ReNorm tests");
+        .push(DnType::OrganizationName, "voms-proxy tests");
     user.distinguished_name
         .push(DnType::OrganizationalUnitName, "Test User");
     let above = user.signed_by(&user_key, &authority).unwrap();
@@ -187,7 +187,7 @@ fn status(name: &str, extension: Option<Vec<u8>>) -> Status {
     assert_eq!(proxy::organisation(&credentials), usable);
     assert_eq!(
         status.identity.as_deref(),
-        Some("/O=ReNorm tests/OU=Test User")
+        Some("/O=voms-proxy tests/OU=Test User")
     );
     status
 }

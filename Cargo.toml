@@ -1,6 +1,6 @@
 [package]
 name = "voms-proxy"
-version = "0.1.0"
+version = "0.1.1"
 description = "Find, examine and make VOMS grid proxies: read the user certificate (PEM or .p12), ask a VOMS server for attributes, and build an RFC 3820 proxy"
 keywords = ["voms", "grid", "x509", "proxy", "wlcg"]
 categories = ["science", "authentication", "cryptography"]

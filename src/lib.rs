@@ -1,9 +1,6 @@
 //! Find the grid proxy a user has on this machine and say what state it is in, or make one
 //! from the user's certificate (`user`, `make`).
 //!
-//! Lifted from ReNorm `engine/src/proxy.rs` and `proxy/der.rs` at commit c0aa60b (sagitta carried
-//! a verbatim copy of `der.rs`); `utc` was inlined from ReNorm `press.rs`.
-//!
 //! The search follows what `voms-proxy-init` and similar tools do: a path the program was
 //! given, then the `X509_USER_PROXY` variable, then `/tmp/x509up_u<user id>`. Nothing of XRootD,
 //! Globus, or VOMS was read into this code or copied; the order and the file's layout are from
