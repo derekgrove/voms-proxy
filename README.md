@@ -29,5 +29,4 @@ The proxy's key is RSA 2048 (generated with `rsa`, signed with `ring`); keys are
 memory when dropped and never printed. The VOMS attributes in a proxy are read as it states them;
 their signature is left to the storage that receives them.
 
-Part of [hep-crates](https://gitlab.cern.ch/dgrove/hep-crates), Rust tools for high-energy
-physics that are published one crate per tool. Licensed under the MIT license.
+Source: <https://gitlab.cern.ch/dgrove/voms-proxy>. Licensed under the MIT license.
