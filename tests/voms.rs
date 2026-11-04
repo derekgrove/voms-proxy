@@ -228,6 +228,17 @@ fn attributes_that_end_before_the_proxy_are_warned_about() {
     assert_ne!(status.expires, status.attributes_expire);
 }
 
+/// Attributes that end a moment before the proxy, as voms-proxy-init writes them (a second
+/// earlier), add no warning: only an hour or more is worth one.
+#[test]
+fn attributes_that_end_a_moment_before_the_proxy_are_not_warned_about() {
+    let until = seconds(12) - 2;
+    let status = status("moment", Some(voms(&[b"/cms"], seconds(-1), until)));
+    assert_eq!(status.state, "valid");
+    assert_eq!(status.attributes_expire, Some(written(until)));
+    assert_eq!(status.warning, None);
+}
+
 /// Attributes that have ended leave the proxy valid, since some storage accepts it by its
 /// owner alone, and the warning says what ended and what to do.
 #[test]

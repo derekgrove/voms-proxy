@@ -366,7 +366,8 @@ pub fn examine(credentials: &Credentials, now: i64) -> (Status, Option<Loaded>) 
             let from = utc(held.not_before);
             format!("The proxy's VOMS attributes are not valid until {from}")
         });
-        let short = (now < held.not_after && held.not_after < ends).then(|| {
+        // voms-proxy-init's attributes end a second before its proxy: only an hour is worth saying.
+        let short = (now < held.not_after && held.not_after + 3600 <= ends).then(|| {
             format!("The proxy's VOMS attributes end at {until}, before the proxy itself does")
         });
         status.renew = ended.is_some();
