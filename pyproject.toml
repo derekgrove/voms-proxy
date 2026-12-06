@@ -31,8 +31,8 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://gitlab.cern.ch/dgrove/voms-proxy"
-Repository = "https://gitlab.cern.ch/dgrove/voms-proxy"
+Homepage = "https://github.com/derekgrove/voms-proxy"
+Repository = "https://github.com/derekgrove/voms-proxy"
 
 [project.scripts]
 voms-proxy = "voms_proxy.cli:main"
