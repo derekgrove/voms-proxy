@@ -1,7 +1,7 @@
 [package]
 name = "voms-proxy"
-version = "0.1.2"
-description = "Find, examine and make VOMS grid proxies: read the user certificate (PEM or .p12), ask a VOMS server for attributes, and build an RFC 3820 proxy"
+version = "0.2.0"
+description = "Pure-Rust library for discovering, inspecting, and generating RFC 3820 X.509 proxy certificates with VOMS attribute extensions"
 keywords = ["voms", "grid", "x509", "proxy", "wlcg"]
 categories = ["science", "authentication", "cryptography"]
 readme = "README.md"
@@ -10,6 +10,7 @@ repository = "https://gitlab.cern.ch/dgrove/voms-proxy"
 edition = "2021"
 rust-version = "1.91"
 license = "MIT"
+exclude = ["python/", "pyproject.toml", ".avatar/", ".gitlab-ci.yml", ".github/"]
 
 [dependencies]
 grid-trust = "0.1"
@@ -23,6 +24,7 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 des = "0.8"
 aes = "0.8"
 cbc = "0.1"
+zeroize = { version = "1", features = ["alloc"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -34,6 +36,6 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 [profile.release]
 debug = 1
 
-# Dependencies (decompression, TLS, JSON) optimized in dev and test builds; this crate as usual.
+# Optimize cryptographic and TLS dependencies in dev/test builds (notably RSA key generation).
 [profile.dev.package."*"]
 opt-level = 2

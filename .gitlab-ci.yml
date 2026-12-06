@@ -1,6 +1,54 @@
-# Build and test on every push, with the Rust image from CERN's mirror of Docker Hub.
-test:
+stages:
+  - test
+  - build
+  - publish
+
+# Build and test the Rust crate on every push using CERN's Docker Hub mirror.
+test-rust:
+  stage: test
   image: registry.cern.ch/docker.io/library/rust:1.91
   script:
     - cargo test --all-targets --locked
     - cargo test --doc --locked
+    - rustup component add clippy
+    - cargo clippy --all-targets --locked -- -D warnings
+    - RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+
+# Build manylinux_2_28 x86_64 abi3 wheel and sdist, install into a clean venv, and run Python tests.
+build-python-linux:
+  stage: build
+  image: quay.io/pypa/manylinux_2_28_x86_64
+  variables:
+    CARGO_TERM_COLOR: always
+  before_script:
+    - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.91.0 --profile minimal
+    - export PATH="$HOME/.cargo/bin:/opt/python/cp312-cp312/bin:$PATH"
+    - python3 -m pip install --upgrade pip maturin twine
+  script:
+    - export PATH="$HOME/.cargo/bin:/opt/python/cp312-cp312/bin:$PATH"
+    - maturin build --release --compatibility manylinux_2_28 --sdist --out dist
+    - twine check dist/*
+    - python3 -m venv .test-venv
+    - .test-venv/bin/pip install dist/*.whl
+    - .test-venv/bin/python -m unittest discover -s python/tests -v
+    - .test-venv/bin/voms-proxy --version
+    - .test-venv/bin/voms-proxy servers
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 7 days
+
+# Publish manylinux wheel (and sdist if not yet uploaded) to PyPI on version tags (vX.Y.Z).
+# Requires masked CI variable PYPI_API_TOKEN set in GitLab CI/CD settings.
+publish-pypi:
+  stage: publish
+  image: registry.cern.ch/docker.io/library/python:3.12-slim
+  needs:
+    - test-rust
+    - build-python-linux
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/'
+      when: on_success
+  script:
+    - pip install --no-cache-dir twine
+    - TWINE_USERNAME=__token__ TWINE_PASSWORD="$PYPI_API_TOKEN" twine upload --skip-existing dist/*

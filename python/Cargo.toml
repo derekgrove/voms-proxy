@@ -1,0 +1,21 @@
+[package]
+name = "voms-proxy-py"
+version = "0.2.0"
+description = "PyO3 Python bindings for voms-proxy"
+repository = "https://gitlab.cern.ch/dgrove/voms-proxy"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+voms-proxy = { path = ".." }
+pyo3 = { version = "0.24", features = ["abi3-py39"] }
+zeroize = { version = "1", features = ["alloc"] }
+
+[profile.release]
+lto = "thin"
+strip = true

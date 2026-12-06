@@ -1,10 +1,8 @@
-//! What a proxy's status says of its VOMS attributes: which experiment they are for, when
-//! they end, and what is said when they end before the proxy or cannot be read.
+//! Integration tests for VOMS Attribute Certificate parsing and status diagnostics.
 //!
-//! Every certificate, key, and attribute certificate is made when a test runs; none is
-//! committed, and none is taken from a real proxy. The attribute certificate is assembled by
-//! hand in the layout of RFC 5755 section 4.1 and GFD-I.182 section 4.1, and is not signed:
-//! the reader shows what a proxy states and decides nothing by it.
+//! All certificates, key pairs, and synthetic unsigned RFC 5755 / OGF GFD-I.182 attribute
+//! certificates are generated ephemerally at test runtime; no real grid credentials are stored
+//! in the repository.
 
 use rcgen::{CertificateParams, CustomExtension, DnType, IsCa, Issuer, KeyPair};
 use std::path::PathBuf;

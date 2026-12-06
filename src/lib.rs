@@ -1,17 +1,22 @@
-//! Find the grid proxy a user has on this machine and say what state it is in, or make one
-//! from the user's certificate (`user`, `make`).
+//! Discovery, inspection, and generation of RFC 3820 X.509 grid proxy certificates with VOMS
+//! attribute extensions.
 //!
-//! The search follows what `voms-proxy-init` and similar tools do: a path the program was
-//! given, then the `X509_USER_PROXY` variable, then `/tmp/x509up_u<user id>`. Nothing of XRootD,
-//! Globus, or VOMS was read into this code or copied; the order and the file's layout are from
-//! their documentation and from RFC 3820.
-//! Documentation: <https://www.rfc-editor.org/rfc/rfc3820>;
-//! <https://italiangrid.github.io/voms/documentation/voms-clients-guide/3.0.3/>;
-//! <https://www.ogf.org/documents/GFD.182.pdf>
-//! The VOMS attributes inside the proxy are read too: which experiment (virtual organisation)
-//! they are for, and when they end, which can be before the proxy does.
-//! Limits: the attributes are read as the proxy states them and their signature is not
-//! checked, since a storage decides for itself; there is no usual place on Windows.
+//! Proxy file discovery follows standard WLCG and Globus conventions: an explicitly configured
+//! path takes precedence, followed by the `X509_USER_PROXY` environment variable, and finally
+//! `/tmp/x509up_u<euid>` on Unix systems. Certificate chain parsing, VOMS Attribute Certificate
+//! extraction, and proxy construction are implemented directly from published specifications
+//! without external Globus, XRootD, or VOMS client libraries:
+//!
+//! - RFC 3820: <https://www.rfc-editor.org/rfc/rfc3820>
+//! - VOMS Clients Guide: <https://italiangrid.github.io/voms/documentation/voms-clients-guide/3.0.3/>
+//! - OGF GFD-I.182: <https://www.ogf.org/documents/GFD.182.pdf>
+//!
+//! # Limitations
+//!
+//! Embedded VOMS Attribute Certificates are parsed for informational reporting only; their
+//! cryptographic signatures are not verified by this crate, as authorization and signature
+//! validation are performed by the receiving storage or compute service. On non-Unix targets,
+//! no default proxy location or ownership verification is defined.
 
 pub mod der;
 pub mod make;
@@ -19,53 +24,52 @@ pub mod pem;
 pub mod server;
 pub mod user;
 
-use rustls::pki_types::CertificateDer;
 use serde::Serialize;
 use std::path::Path;
 
-/// Where the grid credentials are: each a chosen path, or one found the way grid tools look.
+/// Resolved paths and discovery metadata for grid X.509 credentials.
 #[derive(Clone, Debug, Default)]
 pub struct Credentials {
-    /// The proxy file: the proxy certificate, its key, and the certificates above it.
+    /// Path to the proxy certificate file (proxy certificate, private key, and issuer chain).
     pub proxy: Option<String>,
-    /// Which rule found the proxy: `settings`, `environment`, or `usual`.
+    /// Resolution source that selected `proxy`: `"settings"`, `"environment"`, or `"usual"`.
     pub rule: Option<&'static str>,
-    /// The places that were looked in and held no proxy.
+    /// Candidate locations checked during discovery that did not contain a proxy file.
     pub tried: Vec<String>,
-    /// A folder of extra certificate authorities to trust, as `X509_CERT_DIR` names it.
+    /// Directory of additional trusted CA certificates (analogous to `X509_CERT_DIR`).
     pub authorities: Option<String>,
-    /// The experiment the program chose, in lower case; the proxy's own when none is chosen.
+    /// Target Virtual Organisation (experiment) identifier in lowercase, if explicitly configured.
     pub experiment: Option<String>,
 }
 
-/// What a machine offers when credentials are looked for.
+/// Environment and host-default search paths for grid credentials.
 #[derive(Clone, Debug, Default)]
 pub struct Places {
-    /// The value of `X509_USER_PROXY`.
+    /// Value of the `X509_USER_PROXY` environment variable, if set.
     pub proxy_variable: Option<String>,
-    /// The per-user file grid tools write by default.
+    /// Default per-user proxy path (typically `/tmp/x509up_u<euid>` on Unix).
     pub usual_proxy: Option<String>,
-    /// The value of `X509_CERT_DIR`.
+    /// Value of the `X509_CERT_DIR` environment variable, if set.
     pub authorities_variable: Option<String>,
-    /// The folder grid tools read by default.
+    /// Default system CA certificate directory (typically `/etc/grid-security/certificates`).
     pub usual_authorities: Option<String>,
 }
 
-/// The numeric id of the user this process runs as, which is what grid tools name the file by.
+/// Returns the effective numeric user ID (`geteuid`) of the current process on Unix.
 #[cfg(unix)]
 fn user() -> Option<u32> {
     // SAFETY: geteuid takes no argument, touches no memory, and cannot fail.
     Some(unsafe { libc::geteuid() })
 }
 
-/// The numeric id of the user; grid proxies have no usual place on this platform.
+/// Returns `None` on non-Unix targets where no default UID-based proxy path is defined.
 #[cfg(not(unix))]
 fn user() -> Option<u32> {
     None
 }
 
 impl Places {
-    /// Read what this machine and this process's environment offer.
+    /// Populates search paths from the current process environment and platform defaults.
     pub fn here() -> Self {
         Self {
             proxy_variable: std::env::var("X509_USER_PROXY").ok(),
@@ -77,21 +81,24 @@ impl Places {
 }
 
 impl Credentials {
-    /// Take the paths the program chose, or else what this machine offers.
+    /// Resolves credential paths using explicit overrides first, falling back to [`Places::here`].
     pub fn chosen(proxy: Option<String>, authorities: Option<String>) -> Self {
         Self::found(proxy, authorities, &Places::here())
     }
 
-    /// Name the experiment whose grid storage the proxy is presented to.
+    /// Associates a normalized lowercase Virtual Organisation (experiment) name with these credentials.
     pub fn for_experiment(mut self, experiment: Option<String>) -> Self {
         let named = experiment.map(|name| name.trim().to_lowercase());
         self.experiment = named.filter(|name| !name.is_empty());
         self
     }
 
-    /// Choose each path by rule: the program's choice (`settings`) first, then the variable, then the usual place when
-    /// something is there. A path that was named is kept even when nothing is there, so that
-    /// its absence is reported instead of another file being used without a word.
+    /// Resolves proxy and CA directory paths according to standard precedence: explicit
+    /// configuration (`"settings"`), environment variable (`"environment"`), and finally the
+    /// platform default (`"usual"`) if present on disk.
+    ///
+    /// Explicitly configured or environment-specified paths are preserved even when absent so
+    /// subsequent inspection reports a missing file rather than silently falling back.
     pub fn found(proxy: Option<String>, authorities: Option<String>, places: &Places) -> Self {
         let given = |path: &Option<String>| {
             let trimmed = path.as_deref().map(str::trim);
@@ -124,66 +131,64 @@ impl Credentials {
     }
 }
 
-/// The state of the grid proxy, for the user and for deciding whether to present it.
+/// Diagnostic summary of a grid proxy certificate and its embedded VOMS attributes.
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
-    /// `none`, `missing`, `unreadable`, `unsafe`, `noCertificate`, `noKey`, `notYetValid`,
-    /// `expired`, or `valid`.
+    /// Validation state: `"none"`, `"missing"`, `"unreadable"`, `"unsafe"`, `"noCertificate"`,
+    /// `"noKey"`, `"notYetValid"`, `"expired"`, or `"valid"`.
     pub state: &'static str,
+    /// Path to the inspected proxy file, if resolved.
     pub path: Option<String>,
-    /// Which rule found it: `settings`, `environment`, or `usual`.
+    /// Discovery rule that selected `path`: `"settings"`, `"environment"`, or `"usual"`.
     pub rule: Option<&'static str>,
-    /// The places looked in that held none.
+    /// Candidate locations checked that held no proxy file.
     pub tried: Vec<String>,
-    /// Whose proxy it is: the subject of the certificate the proxy was made from.
+    /// End-entity Distinguished Name (`/KEY=value...`) of the proxy holder, if the chain links cleanly.
     pub identity: Option<String>,
-    /// When it stops being valid, as UTC text.
+    /// Earliest `NotAfter` timestamp across the parsed certificate chain, formatted as ISO 8601 UTC.
     pub expires: Option<String>,
+    /// Remaining lifetime of the proxy certificate in seconds (negative if expired).
     pub seconds_left: Option<i64>,
-    /// The experiment (virtual organisation) the proxy's VOMS attributes are for.
+    /// Virtual Organisation parsed from the first VOMS Attribute Certificate, if present.
     pub organisation: Option<String>,
-    /// When the VOMS attributes stop being valid, as UTC text.
+    /// Expiration timestamp of the VOMS Attribute Certificate, formatted as ISO 8601 UTC.
     pub attributes_expire: Option<String>,
-    /// Seconds until then.
+    /// Remaining lifetime of the VOMS Attribute Certificate in seconds (negative if expired).
     pub attributes_left: Option<i64>,
-    /// Something that works but that other grid tools would refuse.
+    /// Non-fatal diagnostics (e.g., overly permissive file mode or shortened/expired VOMS attributes).
     pub warning: Option<String>,
-    /// One sentence saying what the state means.
+    /// Human-readable summary of the proxy state.
     pub message: String,
-    /// Whether a new proxy is what it needs: there is none, it expired, or its VOMS attributes
-    /// did. The program says how to make one.
+    /// Indicates whether generating a new proxy is recommended (missing, expired, or expired VOMS attributes).
     pub renew: bool,
 }
 
 impl Status {
-    /// Whether the proxy can be presented to a storage.
+    /// Returns `true` if the proxy certificate is valid and can be presented for TLS authentication.
     pub fn usable(&self) -> bool {
         self.state == "valid"
     }
 }
 
-/// A proxy that can be presented: its certificates in the file's order, and its key. It is
-/// `grid-trust`'s type, so a loaded proxy goes straight to [`grid_trust::client_config`].
+/// Loaded X.509 certificate chain and corresponding private key ready for TLS client authentication.
+///
+/// Re-exported from `grid-trust` so loaded credentials can be passed directly to
+/// [`grid_trust::client_config`].
 pub use grid_trust::Loaded;
 
-/// Overwrite bytes that held a secret, in a way the compiler does not remove.
+/// Overwrites `bytes` with zeros using `zeroize` so the compiler cannot elide the wipe.
 pub fn wipe(bytes: &mut [u8]) {
-    for byte in bytes.iter_mut() {
-        // SAFETY: byte is a valid, aligned and exclusive reference to one u8.
-        unsafe { std::ptr::write_volatile(byte, 0) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    zeroize::Zeroize::zeroize(bytes);
 }
 
-/// Seconds since 1970 as UTC text to the second.
+/// Formats a UNIX timestamp (seconds since 1970-01-01T00:00:00Z) as ISO 8601 UTC text.
 pub fn utc(seconds: i64) -> String {
-    let seconds = seconds.max(0) as u64;
-    let (days, rest) = (seconds / 86400, seconds % 86400);
-    let shifted = days as i64 + 719468;
-    let era = shifted.div_euclid(146097);
-    let day = shifted.rem_euclid(146097);
-    let year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
+    let (days, rest) = (seconds.div_euclid(86400), seconds.rem_euclid(86400) as u64);
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day = shifted.rem_euclid(146_097);
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
     let within = day - (365 * year + year / 4 - year / 100);
     let month = (5 * within + 2) / 153;
     let date = within - (153 * month + 2) / 5 + 1;
@@ -196,7 +201,7 @@ pub fn utc(seconds: i64) -> String {
     format!("{year:04}-{month:02}-{date:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-/// A length of time in the largest unit that fits.
+/// Formats a positive duration in seconds using the coarsest applicable unit (days, hours, or minutes).
 fn span(seconds: i64) -> String {
     let (amount, unit) = match seconds {
         86400.. => (seconds / 86400, "day"),
@@ -206,81 +211,177 @@ fn span(seconds: i64) -> String {
     format!("{amount} {unit}{}", if amount == 1 { "" } else { "s" })
 }
 
-/// Say why a file is not taken as the user's proxy, or what about it other tools would refuse.
-/// A file another account owns is never used, however it was named: a shared folder lets
-/// anyone put a file where a variable points. The usual place must also hold the file itself.
+/// Opens a proxy file once and verifies ownership, file type, and restrictive permissions on Unix.
+///
+/// Rejects files not owned by the effective UID, symlinks/non-regular files at the default `/tmp`
+/// location, files that change identity between `lstat` and `fstat`, and files readable or
+/// writable by group or others (`mode & 0o077 != 0`).
 #[cfg(unix)]
-fn unsafe_file(path: &str, usual: bool) -> (Option<String>, Option<String>) {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(held) = std::fs::symlink_metadata(path) else {
-        return (None, None);
+fn open_checked(path: &str, usual: bool) -> Result<std::fs::File, (&'static str, String)> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let lstat = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(("missing", "does not exist".into()));
+        }
+        Err(error) => {
+            return Err((
+                "unreadable",
+                format!("could not be reached ({})", error.kind()),
+            ));
+        }
     };
-    let read = std::fs::metadata(path).ok();
-    let owner = read.as_ref().map_or(held.uid(), |read| read.uid());
-    let other = user().is_some_and(|user| user != owner || user != held.uid());
-    if other || (usual && !held.is_file()) {
-        let why = "it is not an ordinary file owned by you";
-        return (Some(why.into()), None);
+    if user().is_some_and(|uid| uid != lstat.uid()) || (usual && !lstat.is_file()) {
+        return Err((
+            "unsafe",
+            "is not used: it is not an ordinary file owned by you".into(),
+        ));
     }
-    let open = read.is_some_and(|read| read.mode() & 0o077 != 0);
-    let warning = "Other accounts on this machine can read this proxy; grid tools want it private";
-    (None, open.then(|| warning.into()))
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    let flags = libc::O_NONBLOCK | if usual { libc::O_NOFOLLOW } else { 0 };
+    options.custom_flags(flags);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err((
+                "unsafe",
+                "is not used: it is not an ordinary file owned by you".into(),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(("missing", "does not exist".into()));
+        }
+        Err(error) => {
+            return Err((
+                "unreadable",
+                format!("could not be read ({})", error.kind()),
+            ));
+        }
+    };
+    let fstat = file
+        .metadata()
+        .map_err(|error| ("unreadable", format!("could not be read ({})", error.kind())))?;
+    if !fstat.is_file() {
+        return Err(("unreadable", "is not an ordinary file".into()));
+    }
+    if user().is_some_and(|uid| uid != fstat.uid())
+        || (usual && (fstat.dev() != lstat.dev() || fstat.ino() != lstat.ino()))
+    {
+        return Err((
+            "unsafe",
+            "is not used: it is not an ordinary file owned by you".into(),
+        ));
+    }
+    if fstat.mode() & 0o077 != 0 {
+        return Err((
+            "unsafe",
+            format!(
+                "is not used: other accounts can access this proxy; fix with: chmod 600 {path}"
+            ),
+        ));
+    }
+    Ok(file)
 }
 
-/// Ownership is not examined on this platform.
+/// Opens a proxy file on non-Unix targets; Unix ownership and mode checks are not available.
 #[cfg(not(unix))]
-fn unsafe_file(_: &str, _: bool) -> (Option<String>, Option<String>) {
-    (None, None)
+fn open_checked(path: &str, _usual: bool) -> Result<std::fs::File, (&'static str, String)> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(("missing", "does not exist".into()));
+        }
+        Err(error) => {
+            return Err((
+                "unreadable",
+                format!("could not be reached ({})", error.kind()),
+            ));
+        }
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|error| ("unreadable", format!("could not be read ({})", error.kind())))?;
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err(("unreadable", "is not an ordinary file".into()));
+    }
+    Ok(file)
 }
 
-/// The largest file read as a proxy, in bytes.
-const LIMIT: u64 = 1 << 20;
+/// Maximum proxy or credential file size accepted (1 MiB).
+pub(crate) const LIMIT: u64 = 1 << 20;
 
-/// Read a proxy file's certificates and key, or say which of them it lacks: the state name
-/// (`unreadable`, `noCertificate`, `noKey`) and what the file does.
-pub fn load(path: &str) -> Result<Loaded, (&'static str, String)> {
+/// Reads and validates a proxy certificate chain and matching private key from an open file.
+fn load_file(file: std::fs::File) -> Result<Loaded, (&'static str, String)> {
     use std::io::Read;
     let unreadable = |what: String| ("unreadable", what);
-    if !std::fs::metadata(path).is_ok_and(|held| held.is_file()) {
-        return Err(unreadable("is not an ordinary file".into()));
-    }
-    let mut bytes = Vec::new();
-    let read = std::fs::File::open(path)
-        .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    let read = file
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
         .map_err(|error| unreadable(format!("could not be read ({})", error.kind())))?;
     if read as u64 > LIMIT {
         return Err(unreadable("is too large to be a proxy".into()));
     }
-    let chain: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut bytes.as_slice())
-        .filter_map(|found| found.ok())
-        .collect();
+    let mut chain = Vec::new();
+    for entry in rustls_pemfile::certs(&mut bytes.as_slice()) {
+        let cert = entry.map_err(|_| {
+            (
+                "noCertificate",
+                "holds a malformed PEM certificate block".into(),
+            )
+        })?;
+        chain.push(cert);
+    }
     if chain.is_empty() {
         return Err(("noCertificate", "holds no certificate".into()));
     }
     let key = rustls_pemfile::private_key(&mut bytes.as_slice())
-        .ok()
-        .flatten();
-    let key = key.ok_or(("noKey", "holds no private key".to_owned()))?;
-    let ring = rustls::crypto::ring::default_provider();
-    if ring.key_provider.load_private_key(key.clone_key()).is_err() {
-        let what =
-            "holds a private key of a kind that cannot be used (an RSA key needs 2048 bits or more)";
-        return Err(("noKey", what.into()));
+        .map_err(|_| ("noKey", "holds a malformed private key block".to_owned()))?
+        .ok_or(("noKey", "holds no private key".to_owned()))?;
+    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key).map_err(|_| {
+        (
+            "noKey",
+            "holds a private key of a kind that cannot be used (an RSA key needs 2048 bits or more)"
+                .to_owned(),
+        )
+    })?;
+    if let Some(spki) = signing_key.public_key() {
+        let matches = der::parts(&chain[0]).is_some_and(|parts| parts.spki == spki.as_ref());
+        if !matches {
+            return Err((
+                "noKey",
+                "holds a private key that does not match its proxy certificate".into(),
+            ));
+        }
     }
     Ok(Loaded { chain, key })
 }
 
-/// Name whose proxy a chain is: the first certificate that is not itself a proxy, when every
-/// certificate before it was issued by the one after.
-fn identity(chain: &[der::Certificate]) -> Option<String> {
-    let linked = chain
-        .windows(2)
-        .all(|pair| pair[0].issuer == pair[1].subject);
-    let owner = chain.iter().find(|certificate| !certificate.proxy)?;
-    linked.then(|| owner.subject.clone())
+/// Loads the PEM-encoded certificate chain and matching private key from `path`, validating that
+/// the key is supported by the `ring` cryptographic provider and corresponds to the leaf certificate.
+///
+/// On failure, returns a pair `(state, description)` where `state` is one of `"unreadable"`,
+/// `"noCertificate"`, or `"noKey"`.
+pub fn load(path: &str) -> Result<Loaded, (&'static str, String)> {
+    let file = std::fs::File::open(path)
+        .map_err(|error| ("unreadable", format!("could not be read ({})", error.kind())))?;
+    if !file.metadata().is_ok_and(|held| held.is_file()) {
+        return Err(("unreadable", "is not an ordinary file".into()));
+    }
+    load_file(file)
 }
 
-/// Describe the proxy the credentials name, at a given time, and load it when it can be used.
+/// Extracts the end-entity subject DN from a linked certificate chain, returning `None` if every
+/// certificate is itself a proxy.
+fn identity(chain: &[der::Certificate]) -> Option<String> {
+    chain
+        .iter()
+        .find(|certificate| !certificate.proxy)
+        .map(|owner| owner.subject.clone())
+}
+
+/// Evaluates the proxy specified by `credentials` at UNIX timestamp `now`, returning its
+/// diagnostic [`Status`] and, when valid, the [`Loaded`] certificate chain and private key.
 pub fn examine(credentials: &Credentials, now: i64) -> (Status, Option<Loaded>) {
     let mut status = Status {
         path: credentials.proxy.clone(),
@@ -299,43 +400,38 @@ pub fn examine(credentials: &Credentials, now: i64) -> (Status, Option<Loaded>) 
         status.message = format!("The grid proxy at {path} {what}");
         (status, None)
     };
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    let file = match open_checked(path, credentials.rule == Some("usual")) {
+        Ok(file) => file,
+        Err(("missing", what)) => {
             status.renew = true;
-            return fail(status, "missing", "does not exist".into());
+            return fail(status, "missing", what);
         }
-        Err(error) => {
-            let what = format!("could not be reached ({})", error.kind());
-            return fail(status, "unreadable", what);
-        }
-    }
-    let (refused, warning) = unsafe_file(path, credentials.rule == Some("usual"));
-    if let Some(why) = refused {
-        return fail(status, "unsafe", format!("is not used: {why}"));
-    }
-    let loaded = match load(path) {
+        Err((state, what)) => return fail(status, state, what),
+    };
+    let loaded = match load_file(file) {
         Ok(loaded) => loaded,
         Err((state, what)) => return fail(status, state, what),
     };
-    // The proxy's own certificate must be understood; one above it that is not only leaves
-    // the identity unsaid.
-    let read: Vec<der::Certificate> = loaded
-        .chain
-        .iter()
-        .map_while(|held| der::read(held))
-        .collect();
-    if read.is_empty() {
-        let what = "holds a certificate that could not be read";
+    let mut read = Vec::with_capacity(loaded.chain.len());
+    for held in &loaded.chain {
+        let Some(cert) = der::read(held) else {
+            let what = "holds a certificate that could not be read";
+            return fail(status, "noCertificate", what.into());
+        };
+        read.push(cert);
+    }
+    let linked = read
+        .windows(2)
+        .all(|pair| pair[0].issuer == pair[1].subject);
+    if !linked {
+        let what = "holds a certificate chain whose issuers do not match";
         return fail(status, "noCertificate", what.into());
     }
-    let whole = read.len() == loaded.chain.len();
     let begins = read.iter().map(|held| held.not_before).max().unwrap_or(0);
     let ends = read.iter().map(|held| held.not_after).min().unwrap_or(0);
-    status.identity = whole.then(|| identity(&read)).flatten();
+    status.identity = identity(&read);
     status.expires = Some(utc(ends));
     status.seconds_left = Some(ends - now);
-    status.warning = warning;
     // The attributes of the newest proxy that has any are the ones a storage evaluates.
     let attributes = read.iter().find_map(|held| held.attributes.as_ref());
     status.organisation = attributes.map(|held| held.organisation.clone());
@@ -352,53 +448,74 @@ pub fn examine(credentials: &Credentials, now: i64) -> (Status, Option<Loaded>) 
         );
         return fail(status, "notYetValid", what);
     }
+    let mut warnings = Vec::new();
     if let Some(held) = attributes {
         let until = utc(held.not_after);
         // Left to the storage: some accept a proxy by its owner alone.
-        let ended = (now >= held.not_after).then(|| {
-            format!(
+        if now >= held.not_after {
+            warnings.push(format!(
                 "The proxy's VOMS attributes for {} expired at {until}; storage that asks for \
                  them will refuse it",
                 held.organisation
-            )
-        });
-        let early = (now < held.not_before).then(|| {
+            ));
+            status.renew = true;
+        }
+        if now < held.not_before {
             let from = utc(held.not_before);
-            format!("The proxy's VOMS attributes are not valid until {from}")
-        });
+            warnings.push(format!(
+                "The proxy's VOMS attributes are not valid until {from}"
+            ));
+        }
         // voms-proxy-init's attributes end a second before its proxy: only an hour is worth saying.
-        let short = (now < held.not_after && held.not_after + 3600 <= ends).then(|| {
-            format!("The proxy's VOMS attributes end at {until}, before the proxy itself does")
-        });
-        status.renew = ended.is_some();
-        let said = [status.warning.take(), ended, early, short];
-        let said: Vec<String> = said.into_iter().flatten().collect();
-        status.warning = (!said.is_empty()).then(|| said.join(". "));
+        if now < held.not_after && held.not_after.saturating_add(3600) <= ends {
+            warnings.push(format!(
+                "The proxy's VOMS attributes end at {until}, before the proxy itself does"
+            ));
+        }
     }
+    if let Some(expected) = credentials.experiment.as_deref() {
+        match status.organisation.as_deref() {
+            Some(actual) if actual == expected => {}
+            Some(actual) => {
+                warnings.push(format!(
+                    "The proxy's VOMS attributes are for {actual}, not {expected}"
+                ));
+                status.renew = true;
+            }
+            None => {
+                warnings.push(format!(
+                    "The proxy carries no VOMS attributes for {expected}"
+                ));
+                status.renew = true;
+            }
+        }
+    }
+    status.warning = (!warnings.is_empty()).then(|| warnings.join(". "));
     status.state = "valid";
     status.message = format!("The grid proxy at {path} is valid for {}", span(ends - now));
     (status, Some(loaded))
 }
 
-/// The time now, in seconds since 1970.
+/// Returns the current system time as seconds since the UNIX epoch (0 if before 1970).
 pub fn now() -> i64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     since.map_or(0, |since| since.as_secs() as i64)
 }
 
-/// Describe the proxy the credentials name as it stands now; nothing is contacted.
+/// Evaluates the proxy referenced by `credentials` at the current system time without performing
+/// network I/O.
 pub fn status(credentials: &Credentials) -> Status {
     examine(credentials, now()).0
 }
 
-/// The experiment (virtual organisation) the usable proxy is for: none when there is no proxy
-/// that can be presented, or when it carries no VOMS attributes.
+/// Returns the Virtual Organisation of a valid proxy's VOMS attributes, or `None` if the proxy
+/// is unusable or carries no readable VOMS attributes.
 pub fn organisation(credentials: &Credentials) -> Option<String> {
     let status = status(credentials);
     status.usable().then_some(status.organisation).flatten()
 }
 
-/// The README's examples, compiled and run as tests.
+/// Compiles and tests code examples from `README.md` as rustdoc tests.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 pub struct ReadmeDoctests;

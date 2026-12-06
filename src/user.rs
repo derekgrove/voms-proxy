@@ -1,12 +1,17 @@
-//! Read the user's own certificate and private key, the pair a certificate authority issued:
-//! `usercert.pem` and `userkey.pem`, or a `.p12` file, decrypting the key with its passphrase.
+//! Discovery, decryption, and loading of user X.509 end-entity certificates and RSA private keys.
 //!
-//! Written from RFC 8018 (PBES2, PBKDF2), RFC 7292 (PKCS #12, its key derivation in appendix B
-//! and its encryption in appendix C), RFC 5958 (PKCS #8) and RFC 8017 (RSA keys); no PKCS
-//! library was read or copied. Limits: RSA keys only. Keys encrypted the old OpenSSL way (a
-//! `Proc-Type` header) and `.p12` files that encrypt with RC2 are refused, with the `openssl`
-//! command that converts them. Key bytes and the passphrase are wiped where this code holds
-//! them; the copy handed to the TLS library and the standard input's buffer are not.
+//! Supports standard PEM credential pairs (`usercert.pem` and `userkey.pem`) as well as PKCS #12
+//! bundles (`.p12`), implemented directly from RFC 8018 (PBES2/PBKDF2), RFC 7292 (PKCS #12,
+//! Appendices B and C), RFC 5958 (PKCS #8), and RFC 8017 (PKCS #1 RSA keys).
+//!
+//! # Limitations
+//!
+//! - Only RSA private keys of at least 2048 bits are supported.
+//! - Legacy OpenSSL PEM encryption (`Proc-Type: 4,ENCRYPTED`) and PKCS #12 files encrypted with
+//!   RC2 or RC4 are rejected with diagnostic `openssl` conversion commands.
+//! - Private key buffers owned directly by this module are zeroized on drop; copies passed to
+//!   `rustls`, `stdin` I/O buffers, and the `String` returned by [`passphrase`] are not managed
+//!   by this crate.
 
 use crate::der::{expect, wrap, INTEGER, OBJECT, OCTETS, SEQUENCE};
 use crate::{der, pem, Loaded};
@@ -15,7 +20,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
-/// The algorithm identifiers read here, as the contents of their OBJECT IDENTIFIER.
+/// ASN.1 OBJECT IDENTIFIER content bytes for supported encryption, derivation, and PKCS #12 types.
 const PBES2: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0d];
 const PBKDF2: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0c];
 const HMAC: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02];
@@ -26,20 +31,76 @@ const DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01];
 const ENCRYPTED_DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x06];
 const BAG: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x0a, 0x01];
 const X509: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x16, 0x01];
-/// What a `.p12` encrypted with RC2 or RC4 is, which this does not read.
+/// Diagnostic suffix for unsupported legacy PKCS #12 RC2/RC4 ciphers.
 const OLD_CIPHERS: &str = "encrypted with RC2 or RC4, which this does not read";
-/// The most rounds of key derivation done for a passphrase.
+/// Upper bound on key-derivation iteration counts to prevent denial-of-service on crafted inputs.
 const MOST_ROUNDS: u32 = 10_000_000;
 
-/// The user's certificate and the private key that belongs to it.
+/// A UTF-8 passphrase stored in a zeroizing buffer that redacts itself in `Debug` output.
+pub struct Passphrase(zeroize::Zeroizing<String>);
+
+impl Passphrase {
+    /// Wraps a `String` so its underlying bytes are zeroized on drop.
+    pub fn new(value: String) -> Self {
+        Self(zeroize::Zeroizing::new(value))
+    }
+
+    /// Returns the passphrase as a string slice.
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl std::ops::Deref for Passphrase {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_str()
+    }
+}
+
+impl AsRef<str> for Passphrase {
+    fn as_ref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl From<String> for Passphrase {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<&str> for Passphrase {
+    fn from(value: &str) -> Self {
+        Self::new(value.to_owned())
+    }
+}
+
+impl std::fmt::Debug for Passphrase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Passphrase([REDACTED])")
+    }
+}
+
+/// A decrypted user X.509 certificate chain and its matching RSA private key.
 pub struct User {
-    /// The certificate, DER.
+    /// End-entity (or proxy) certificate in DER format.
     pub certificate: Vec<u8>,
-    /// The certificates that followed it in its file, in order: those above it, when the file
-    /// holds a chain (a proxy, or a certificate with its authorities).
+    /// Additional issuer certificates following `certificate` in its source PEM file, if any.
     pub above: Vec<Vec<u8>>,
-    /// The private key, PKCS #8 DER; never shown.
+    /// Decrypted private key in PKCS #8 DER format; zeroized on drop.
     key: Vec<u8>,
+}
+
+impl std::fmt::Debug for User {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("User")
+            .field("certificate_len", &self.certificate.len())
+            .field("above_len", &self.above.len())
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl Drop for User {
@@ -49,7 +110,7 @@ impl Drop for User {
 }
 
 impl User {
-    /// The pair as a TLS client presents it.
+    /// Converts these credentials into a [`Loaded`] bundle suitable for TLS client authentication.
     pub fn loaded(&self) -> Loaded {
         Loaded {
             chain: std::iter::once(&self.certificate)
@@ -60,25 +121,26 @@ impl User {
         }
     }
 
-    /// The key, ready to sign.
+    /// Constructs a `ring` RSA signing key pair from the stored PKCS #8 private key.
     pub(crate) fn signer(&self) -> Result<RsaKeyPair, String> {
         RsaKeyPair::from_pkcs8(&self.key).map_err(|_| unusable_key())
     }
 }
 
-/// Where the user's certificate and key are.
+/// On-disk source of a user's X.509 certificate and private key.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
-    /// A certificate file and a key file, both PEM.
+    /// Separate PEM-encoded certificate and private key files.
     Pem { certificate: PathBuf, key: PathBuf },
-    /// One PKCS #12 file holding both.
+    /// Single PKCS #12 (`.p12`) archive containing both certificate and private key.
     P12(PathBuf),
 }
 
 impl Source {
-    /// Find them the way grid tools look: the files `X509_USER_CERT` and `X509_USER_KEY` name,
-    /// else `usercert.pem` and `userkey.pem` in the folder `globus` (`~/.globus`), else
-    /// `usercred.p12` there, else the only `.p12` file there.
+    /// Locates user credentials according to standard grid conventions: explicit `certificate`/`key`
+    /// paths (e.g., from `X509_USER_CERT` and `X509_USER_KEY`), otherwise `usercert.pem` and
+    /// `userkey.pem` inside `globus` (typically `~/.globus`), otherwise `usercred.p12`, or a unique
+    /// `.p12` file in `globus`.
     pub fn find(
         globus: &Path,
         certificate: Option<String>,
@@ -136,7 +198,7 @@ impl Source {
         }
     }
 
-    /// The file holding the private key.
+    /// Returns the path of the file containing the private key.
     pub fn key(&self) -> &Path {
         match self {
             Source::Pem { key, .. } => key,
@@ -144,15 +206,25 @@ impl Source {
         }
     }
 
-    /// Refuse a key file that other accounts on this machine can read, saying how to fix it.
+    /// Verifies on Unix that the private key file is a regular file owned by the effective UID
+    /// and is not group- or world-accessible (`mode & 0o077 == 0`).
     pub fn private(&self) -> Result<(), String> {
         let path = self.key();
         let held = std::fs::metadata(path)
             .map_err(|error| format!("{} cannot be read: {error}", path.display()))?;
+        if !held.is_file() {
+            return Err(format!("{} is not an ordinary file", path.display()));
+        }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            if held.permissions().mode() & 0o077 != 0 {
+            use std::os::unix::fs::MetadataExt;
+            if crate::user().is_some_and(|uid| uid != held.uid()) {
+                return Err(format!(
+                    "{} holds a private key not owned by your account",
+                    path.display()
+                ));
+            }
+            if held.mode() & 0o077 != 0 {
                 return Err(format!(
                     "{0} holds your private key, and other accounts on this machine can read it. \
                      Make it yours alone with: chmod 600 {0}",
@@ -160,11 +232,10 @@ impl Source {
                 ));
             }
         }
-        let _ = held;
         Ok(())
     }
 
-    /// Whether the key is encrypted, so that a passphrase must be asked for.
+    /// Returns `true` if reading this credential requires a decryption passphrase.
     pub fn encrypted(&self) -> Result<bool, String> {
         match self {
             Source::P12(_) => Ok(true),
@@ -172,8 +243,7 @@ impl Source {
         }
     }
 
-    /// Read the certificate and decrypt the key with the passphrase (unused when it is not
-    /// encrypted).
+    /// Loads the certificate and decrypts the private key using `passphrase` (ignored for unencrypted PEM keys).
     pub fn read(&self, passphrase: &str) -> Result<User, String> {
         match self {
             Source::Pem { certificate, key } => {
@@ -226,8 +296,7 @@ impl Source {
                     .map_err(|why| format!("{why} ({})", certificate.display()))
             }
             Source::P12(path) => {
-                let bytes = std::fs::read(path)
-                    .map_err(|error| format!("{} cannot be read: {error}", path.display()))?;
+                let bytes = read_bounded(path)?;
                 p12(&bytes, passphrase).map_err(|why| {
                     let why = match why {
                         Why::Said(why) if why != OLD_CIPHERS => {
@@ -251,7 +320,7 @@ impl Source {
     }
 }
 
-/// Why a `.p12` file was not read: something to say, or a layout not understood.
+/// Internal error classification for PKCS #12 parsing (specific diagnostic vs. unsupported structure).
 enum Why {
     Said(String),
     Shape,
@@ -263,8 +332,8 @@ impl From<String> for Why {
     }
 }
 
-/// The private key block of a PEM key file, the file's text wiped from memory; a key encrypted
-/// the old OpenSSL way (a `Proc-Type` header) is refused with the command that converts it.
+/// Reads the first `*PRIVATE KEY` PEM block from `key`, zeroizing the raw file contents and
+/// rejecting legacy RFC 1421 (`Proc-Type`) header-encrypted keys.
 fn key_block(key: &Path) -> Result<pem::Block, String> {
     let held = text(key)?;
     let found = pem::blocks(&held)
@@ -283,10 +352,33 @@ fn key_block(key: &Path) -> Result<pem::Block, String> {
     Ok(block)
 }
 
-/// The text of a small file.
+/// Reads a bounded file (at most `crate::LIMIT` bytes) into a zeroizing byte buffer.
+fn read_bounded(path: &Path) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("{} cannot be read: {error}", path.display()))?;
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err(format!("{} is not an ordinary file", path.display()));
+    }
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    let read = file
+        .take(crate::LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("{} cannot be read: {error}", path.display()))?;
+    if read as u64 > crate::LIMIT {
+        return Err(format!("{} is too large to be a credential file", path.display()));
+    }
+    Ok(bytes)
+}
+
+/// Reads a bounded UTF-8 text file into memory.
 fn text(path: &Path) -> Result<String, String> {
-    std::fs::read_to_string(path)
-        .map_err(|error| format!("{} cannot be read: {error}", path.display()))
+    let mut raw = read_bounded(path)?;
+    let bytes = std::mem::take(&mut *raw);
+    String::from_utf8(bytes).map_err(|err| {
+        crate::wipe(&mut err.into_bytes());
+        format!("{} is not valid UTF-8 text", path.display())
+    })
 }
 
 fn no_key(path: &Path) -> String {
@@ -301,8 +393,8 @@ fn wrong() -> String {
     "the passphrase is wrong".into()
 }
 
-/// The certificate the key belongs to, with the key and, when `chain` is true, the
-/// certificates after it; the key must be RSA.
+/// Pairs an RSA PKCS #8 private key with its matching certificate by public key equality.
+/// If `chain` is `true`, certificates following the matched certificate are preserved as `above`.
 fn pair(mut certificates: Vec<Vec<u8>>, mut key: Vec<u8>, chain: bool) -> Result<User, String> {
     let public = RsaKeyPair::from_pkcs8(&key).map(|signer| signer.public().as_ref().to_vec());
     let Ok(public) = public else {
@@ -328,7 +420,7 @@ fn pair(mut certificates: Vec<Vec<u8>>, mut key: Vec<u8>, chain: bool) -> Result
     })
 }
 
-/// A whole number of a few bytes, as an iteration count is written.
+/// Parses a positive DER `INTEGER` representing a key-derivation iteration count in `1..=MOST_ROUNDS`.
 fn number(contents: &[u8]) -> Option<u32> {
     if contents.first()? & 0x80 != 0 {
         return None;
@@ -342,7 +434,7 @@ fn number(contents: &[u8]) -> Option<u32> {
         .filter(|n| (1..=MOST_ROUNDS).contains(n))
 }
 
-/// The block ciphers keys are encrypted with.
+/// Supported symmetric block ciphers for private key and PKCS #12 content decryption.
 #[derive(Clone, Copy)]
 enum Cipher {
     TripleDes,
@@ -357,7 +449,7 @@ impl Cipher {
         }
     }
 
-    /// Decrypt in CBC mode and remove the padding; None when the padding is wrong.
+    /// Decrypts `data` in CBC mode and strips PKCS #7 padding; returns `None` on invalid length or padding.
     fn decrypt(self, key: &[u8], iv: &[u8], data: &[u8]) -> Option<Vec<u8>> {
         use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
         let mut buffer = data.to_vec();
@@ -392,9 +484,8 @@ impl Cipher {
     }
 }
 
-/// Decrypt data under an algorithm identifier (its contents: the OID, then its parameters):
-/// PBES2 with PBKDF2 and 3DES or AES, or the PKCS #12 scheme with SHA-1 and 3DES. The result
-/// must be one DER value, or the passphrase was wrong.
+/// Decrypts an ASN.1-wrapped ciphertext using PBES2 (PBKDF2 + AES/3DES-CBC) or PKCS #12 PBE
+/// (SHA-1 + 2-key/3-key 3DES-CBC), verifying that the plaintext is a single DER `SEQUENCE`.
 fn decrypt(algorithm: &[u8], data: &[u8], passphrase: &str) -> Result<Vec<u8>, String> {
     let unknown = || "it is encrypted in a way this cannot read".to_owned();
     let (oid, parameters) = expect(algorithm, OBJECT).ok_or_else(unknown)?;
@@ -429,8 +520,10 @@ fn decrypt(algorithm: &[u8], data: &[u8], passphrase: &str) -> Result<Vec<u8>, S
     }
 }
 
-/// PBES2 (RFC 8018 section 6.2): PBKDF2 with an HMAC, then a CBC cipher; None for parameters
-/// not understood, Some(None) when the padding shows the passphrase was wrong.
+/// Evaluates PBES2 decryption (RFC 8018 Section 6.2).
+///
+/// Returns `None` if the algorithm parameters are unsupported, `Some(None)` if CBC unpadding fails,
+/// or `Some(Some(plaintext))` on success.
 fn pbes2(parameters: &[u8], data: &[u8], passphrase: &str) -> Option<Option<Vec<u8>>> {
     let (parameters, _) = expect(parameters, SEQUENCE)?;
     let (derivation, scheme) = expect(parameters, SEQUENCE)?;
@@ -472,8 +565,8 @@ fn pbes2(parameters: &[u8], data: &[u8], passphrase: &str) -> Option<Option<Vec<
     Some(plain)
 }
 
-/// The key derivation of PKCS #12 (RFC 7292 appendix B.2) with SHA-1: `id` 1 makes a key and 2
-/// an initial vector, `length` bytes of it, from the passphrase as UTF-16 ending in a zero.
+/// Derives `length` bytes of key (`id = 1`) or IV (`id = 2`) material using the PKCS #12 KDF
+/// (RFC 7292 Appendix B.2) with SHA-1 and a NUL-terminated UTF-16BE passphrase encoding.
 fn derive12(passphrase: &str, salt: &[u8], rounds: u32, id: u8, length: usize) -> Vec<u8> {
     const V: usize = 64;
     let fill = |part: &[u8]| -> Vec<u8> {
@@ -500,7 +593,7 @@ fn derive12(passphrase: &str, salt: &[u8], rounds: u32, id: u8, length: usize) -
             hashed = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, hashed.as_ref());
         }
         out.extend_from_slice(hashed.as_ref());
-        let step: Vec<u8> = hashed.as_ref().iter().cycle().take(V).copied().collect();
+        let mut step: Vec<u8> = hashed.as_ref().iter().cycle().take(V).copied().collect();
         for block in input.chunks_mut(V) {
             let mut carry = 1_u16;
             for (byte, add) in block.iter_mut().zip(&step).rev() {
@@ -509,20 +602,46 @@ fn derive12(passphrase: &str, salt: &[u8], rounds: u32, id: u8, length: usize) -
                 carry = sum >> 8;
             }
         }
+        crate::wipe(&mut step);
     }
     crate::wipe(&mut input);
+    if out.len() > length {
+        crate::wipe(&mut out[length..]);
+    }
     out.truncate(length);
     out
 }
 
-/// Take the next value when it has the tag wanted, or say the layout was not understood.
+/// Parses one expected DER element, mapping structural mismatch to [`Why::Shape`].
 fn take(bytes: &[u8], tag: u8) -> Result<(&[u8], &[u8]), Why> {
     expect(bytes, tag).ok_or(Why::Shape)
 }
 
-/// Read a PKCS #12 file (RFC 7292 section 4): its certificates and its one private key.
+/// Extracts `EncryptedContentInfo.encryptedContent`, handling both primitive `[0]` (`0x80`) and
+/// BER-normalized constructed `[0]` (`0xa0`) holding chunked `OCTET STRING`s.
+fn encrypted_content(bytes: &[u8]) -> Result<Vec<u8>, Why> {
+    let (tag, contents, _) = der::item(bytes).ok_or(Why::Shape)?;
+    match tag {
+        0x80 => Ok(contents.to_vec()),
+        0xa0 => {
+            let mut flat = Vec::new();
+            let mut cursor = contents;
+            while !cursor.is_empty() {
+                let (chunk, next) = take(cursor, OCTETS)?;
+                flat.extend_from_slice(chunk);
+                cursor = next;
+            }
+            Ok(flat)
+        }
+        _ => Err(Why::Shape),
+    }
+}
+
+/// Parses a DER or BER (including indefinite-length) PKCS #12 `PFX` archive (RFC 7292 Section 4),
+/// extracting its X.509 certificates and single private key.
 fn p12(bytes: &[u8], passphrase: &str) -> Result<User, Why> {
-    let (pfx, _) = take(bytes, SEQUENCE)?;
+    let normalized = zeroize::Zeroizing::new(der::ber_to_der(bytes).ok_or(Why::Shape)?);
+    let (pfx, _) = take(&normalized, SEQUENCE)?;
     let (_, pfx) = take(pfx, INTEGER)?;
     let (content, _) = take(pfx, SEQUENCE)?;
     let (oid, content) = take(content, OBJECT)?;
@@ -546,8 +665,8 @@ fn p12(bytes: &[u8], passphrase: &str) -> Result<User, Why> {
             let (data, _) = take(data, SEQUENCE)?;
             let (_, data) = take(data, OBJECT)?;
             let (algorithm, data) = take(data, SEQUENCE)?;
-            let (encrypted, _) = take(data, 0x80)?;
-            decrypt(algorithm, encrypted, passphrase)?
+            let encrypted = encrypted_content(data)?;
+            decrypt(algorithm, &encrypted, passphrase)?
         } else {
             continue;
         };
@@ -562,7 +681,7 @@ fn p12(bytes: &[u8], passphrase: &str) -> Result<User, Why> {
     Ok(pair(certificates, std::mem::take(&mut keys.0[0]), false)?)
 }
 
-/// Keys read so far, wiped however the reading ends.
+/// RAII container ensuring extracted PKCS #12 private keys are zeroized on early exit.
 struct Keys(Vec<Vec<u8>>);
 
 impl Drop for Keys {
@@ -571,7 +690,7 @@ impl Drop for Keys {
     }
 }
 
-/// Read a list of bags: certificates, and keys plain or encrypted.
+/// Extracts `keyBag`, `pkcs8ShroudedKeyBag`, and X.509 `certBag` entries from a `SafeContents` sequence.
 fn bags(
     contents: &[u8],
     passphrase: &str,
@@ -606,20 +725,25 @@ fn bags(
     Ok(())
 }
 
-/// Ask for a passphrase on the terminal without showing it; read one line of standard input
-/// when that is not a terminal.
-pub fn passphrase(prompt: &str) -> std::io::Result<String> {
+/// Prompts for and reads a single UTF-8 passphrase line from standard input, returning a
+/// zeroizing [`Passphrase`].
+///
+/// On Unix systems when standard input is a TTY, `prompt` is written to standard error and
+/// terminal echo is disabled (`~ECHO | ECHONL`) for the duration of the read. When standard input
+/// is not a TTY, one line is read silently without printing the prompt. On non-Unix targets,
+/// terminal echo is not suppressed.
+pub fn passphrase(prompt: &str) -> std::io::Result<Passphrase> {
     use std::io::BufRead;
     let quiet = Quiet::new(prompt)?;
-    // Room enough that the line is never moved, so the one copy here is the one wiped; the
-    // standard input's own buffer is not reached.
-    let mut bytes = Vec::with_capacity(4096);
+    // Pre-allocate so typical passphrases are never reallocated before zeroization; stdin's own
+    // internal BufRead buffer is outside this crate's control.
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(4096));
     let read = std::io::stdin().lock().read_until(b'\n', &mut bytes);
     drop(quiet);
     let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
     let line = line.strip_suffix(b"\r").unwrap_or(line);
-    let kept = std::str::from_utf8(line).map(str::to_owned);
-    crate::wipe(&mut bytes);
+    let kept = std::str::from_utf8(line).map(|s| Passphrase::new(s.to_owned()));
+    drop(bytes);
     read?;
     kept.map_err(|_| {
         std::io::Error::new(
@@ -629,42 +753,62 @@ pub fn passphrase(prompt: &str) -> std::io::Result<String> {
     })
 }
 
-/// The terminal's settings while a passphrase is typed: what is typed is not shown, and the
-/// settings come back when this is dropped, or when a signal ends the program first.
+/// Serializes terminal-mode and signal-handler manipulation across concurrent callers.
 #[cfg(unix)]
-struct Quiet(Option<(libc::termios, [libc::sighandler_t; 4])>);
+static PROMPT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The signals that end a program at a prompt: Ctrl-C, Ctrl-\\, a hang-up, and kill.
+/// Saved terminal attributes and complete `sigaction` dispositions for an active prompt.
+#[cfg(unix)]
+struct SavedPrompt {
+    termios: libc::termios,
+    actions: [libc::sigaction; 4],
+}
+
+/// RAII guard that disables terminal echo on Unix and restores prior `termios` and full
+/// `sigaction` dispositions on drop or upon receiving a terminating signal.
+#[cfg(unix)]
+struct Quiet {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    saved: Option<&'static SavedPrompt>,
+}
+
+/// Signals intercepted during masked passphrase entry to restore terminal echo before exit.
 #[cfg(unix)]
 const ENDING: [libc::c_int; 4] = [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP, libc::SIGTERM];
 
-/// The terminal's own settings for the signal handler to put back, those of the prompt now
-/// showing; each prompt's are kept for good (a few bytes), so the handler never reads freed memory.
+/// Pointer to the immutable [`SavedPrompt`] for the currently active prompt; published with
+/// `Ordering::Release` and read in [`interrupted`] with `Ordering::Acquire`. Intentionally leaked
+/// so an in-flight signal handler on any thread never dereferences freed memory.
 #[cfg(unix)]
-static SAVED: std::sync::atomic::AtomicPtr<libc::termios> =
+static ACTIVE: std::sync::atomic::AtomicPtr<SavedPrompt> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
-/// The handler each signal of `ENDING` had before the prompt, to hand the signal on to.
-#[cfg(unix)]
-static BEFORE: [std::sync::atomic::AtomicUsize; 4] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
-
-/// On a signal while the passphrase is typed: show what is typed again, then hand the signal to
-/// the handler there was before (by default, ending the program as it would have). A handler of
-/// the program's own that returns leaves the rest of the passphrase shown as it is typed.
+/// Async-signal-safe handler that restores terminal echo, reinstates the complete previous
+/// `sigaction` disposition (preserving `SA_SIGINFO`, `sa_flags`, and `sa_mask`), and re-raises `signal`.
 #[cfg(unix)]
 extern "C" fn interrupted(signal: libc::c_int) {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::Ordering::Acquire;
     let at = ENDING.iter().position(|ending| *ending == signal);
-    let before = at.map_or(libc::SIG_DFL, |at| BEFORE[at].load(Relaxed));
-    // SAFETY: tcsetattr, signal and raise are async-signal-safe, and a saved pointer is to a
-    // termios tcgetattr filled in that is never freed.
+    // SAFETY: tcsetattr, sigaction, and raise are POSIX async-signal-safe. When non-null, `saved`
+    // was published with Release ordering as an immutable &'static SavedPrompt that is never freed.
     unsafe {
-        let saved = SAVED.load(Relaxed);
-        if !saved.is_null() {
-            libc::tcsetattr(0, libc::TCSANOW, saved);
+        let saved = ACTIVE.load(Acquire);
+        if let Some(saved) = saved.as_ref() {
+            libc::tcsetattr(0, libc::TCSANOW, &saved.termios);
+            if let Some(idx) = at {
+                libc::sigaction(signal, &saved.actions[idx], std::ptr::null_mut());
+            } else {
+                let mut dfl: libc::sigaction = std::mem::zeroed();
+                dfl.sa_sigaction = libc::SIG_DFL;
+                libc::sigemptyset(&mut dfl.sa_mask);
+                libc::sigaction(signal, &dfl, std::ptr::null_mut());
+            }
+        } else {
+            let mut dfl: libc::sigaction = std::mem::zeroed();
+            dfl.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut dfl.sa_mask);
+            libc::sigaction(signal, &dfl, std::ptr::null_mut());
         }
-        libc::signal(signal, before);
         libc::raise(signal);
     }
 }
@@ -673,77 +817,93 @@ extern "C" fn interrupted(signal: libc::c_int) {
 impl Quiet {
     fn new(prompt: &str) -> std::io::Result<Self> {
         use std::io::Write;
-        // SAFETY: isatty only examines the descriptor number it is given.
+        use std::sync::atomic::Ordering::Release;
+        let lock = PROMPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: isatty only inspects the file descriptor number.
         if unsafe { libc::isatty(0) } != 1 {
-            return Ok(Quiet(None));
+            return Ok(Quiet {
+                _lock: lock,
+                saved: None,
+            });
         }
         eprint!("{prompt}");
         std::io::stderr().flush()?;
-        // SAFETY: a zeroed termios is a valid value for tcgetattr to fill in.
-        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
-        // SAFETY: descriptor 0 is a terminal and saved is our own termios.
-        if unsafe { libc::tcgetattr(0, &mut saved) } != 0 {
+        // SAFETY: zeroed termios is valid storage for tcgetattr to populate.
+        let mut saved_termios: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: descriptor 0 is a terminal and saved_termios is valid writable storage.
+        if unsafe { libc::tcgetattr(0, &mut saved_termios) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let mut quiet = saved;
+        let mut quiet = saved_termios;
         quiet.c_lflag &= !libc::ECHO;
         quiet.c_lflag |= libc::ECHONL;
-        let kept: &'static libc::termios = Box::leak(Box::new(saved));
-        SAVED.store(
-            std::ptr::from_ref(kept).cast_mut(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        let handler = interrupted as extern "C" fn(libc::c_int) as libc::sighandler_t;
-        // Each signal's handler is read and kept before the new one is put in its place, and a
-        // signal that was ignored stays ignored.
-        let previous = ENDING.map(|signal| {
-            // SAFETY: a zeroed sigaction is a valid value for sigaction to fill in; asking with a
-            // null new action changes nothing.
-            let mut before: libc::sigaction = unsafe { std::mem::zeroed() };
-            unsafe { libc::sigaction(signal, std::ptr::null(), &mut before) };
-            before.sa_sigaction
-        });
-        for ((slot, before), signal) in BEFORE.iter().zip(previous).zip(ENDING) {
-            slot.store(before, std::sync::atomic::Ordering::Relaxed);
-            if before != libc::SIG_IGN {
-                // SAFETY: the handler calls only async-signal-safe functions.
-                unsafe { libc::signal(signal, handler) };
+        let mut actions: [libc::sigaction; 4] = [unsafe { std::mem::zeroed() }; 4];
+        for (slot, &signal) in actions.iter_mut().zip(&ENDING) {
+            // SAFETY: querying current sigaction with a null new-action pointer has no side effects.
+            if unsafe { libc::sigaction(signal, std::ptr::null(), slot) } != 0 {
+                return Err(std::io::Error::last_os_error());
             }
         }
-        // SAFETY: quiet is a copy of the terminal's own settings.
+        let kept: &'static SavedPrompt = Box::leak(Box::new(SavedPrompt {
+            termios: saved_termios,
+            actions,
+        }));
+        ACTIVE.store(std::ptr::from_ref(kept).cast_mut(), Release);
+        // SAFETY: zeroed sigaction initialized with valid handler, empty mask, and zero flags.
+        let mut new_action: libc::sigaction = unsafe { std::mem::zeroed() };
+        new_action.sa_sigaction = interrupted as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        new_action.sa_flags = 0;
+        unsafe { libc::sigemptyset(&mut new_action.sa_mask) };
+        for (prev, &signal) in kept.actions.iter().zip(&ENDING) {
+            let ignored = (prev.sa_flags & libc::SA_SIGINFO) == 0 && prev.sa_sigaction == libc::SIG_IGN;
+            if !ignored {
+                // SAFETY: `interrupted` calls only POSIX async-signal-safe functions and reads
+                // `ACTIVE` with Acquire ordering.
+                unsafe { libc::sigaction(signal, &new_action, std::ptr::null_mut()) };
+            }
+        }
+        // SAFETY: quiet is a modified copy of the terminal's current termios.
         if unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) } != 0 {
             let error = std::io::Error::last_os_error();
-            drop(Quiet(Some((saved, previous))));
+            drop(Quiet {
+                _lock: lock,
+                saved: Some(kept),
+            });
             return Err(error);
         }
-        Ok(Quiet(Some((saved, previous))))
+        Ok(Quiet {
+            _lock: lock,
+            saved: Some(kept),
+        })
     }
 }
 
 #[cfg(unix)]
 impl Drop for Quiet {
     fn drop(&mut self) {
-        if let Some((saved, previous)) = &self.0 {
-            // SAFETY: restores the settings tcgetattr read, then the handlers there were before.
+        if let Some(saved) = self.saved {
+            // SAFETY: restores original termios and full sigaction dispositions before clearing ACTIVE.
             unsafe {
-                libc::tcsetattr(0, libc::TCSANOW, saved);
-                for (signal, handler) in ENDING.iter().zip(previous) {
-                    libc::signal(*signal, *handler);
+                libc::tcsetattr(0, libc::TCSANOW, &saved.termios);
+                for (signal, action) in ENDING.iter().zip(&saved.actions) {
+                    libc::sigaction(*signal, action, std::ptr::null_mut());
                 }
-                SAVED.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Relaxed);
             }
+            ACTIVE.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
         }
     }
 }
 
-/// Nothing is hidden on this platform; the prompt is still shown.
+/// Fallback prompt guard on non-Unix targets; terminal echo is not suppressed.
 #[cfg(not(unix))]
 struct Quiet;
 
 #[cfg(not(unix))]
 impl Quiet {
     fn new(prompt: &str) -> std::io::Result<Self> {
+        use std::io::Write;
         eprint!("{prompt}");
+        std::io::stderr().flush()?;
         Ok(Quiet)
     }
 }
@@ -774,5 +934,13 @@ mod tests {
         assert_eq!(number(&[0]), None);
         assert_eq!(number(&[0xff]), None, "negative");
         assert_eq!(number(&[0x7f, 0xff, 0xff, 0xff]), None, "too many rounds");
+    }
+
+    #[test]
+    fn passphrase_redacts_debug_output() {
+        let secret = Passphrase::from("top-secret-passphrase");
+        assert_eq!(&*secret, "top-secret-passphrase");
+        assert_eq!(format!("{secret:?}"), "Passphrase([REDACTED])");
+        assert!(!format!("{secret:?}").contains("top-secret"));
     }
 }

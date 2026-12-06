@@ -1,9 +1,8 @@
-//! Making a proxy: the user's certificate and key are read as PEM and as `.p12`, encrypted as
-//! OpenSSL encrypts them, and the proxy made from them is one a status reads as valid, signed by
-//! the user's key, named after the user, and carrying the attribute certificate it was given.
+//! Integration tests for end-entity credential loading (PEM and PKCS #12) and RFC 3820 proxy
+//! generation, signing verification, and atomic persistence.
 //!
-//! Every certificate and key is made when a test runs (rcgen, rsa, and the `openssl` command
-//! when it is installed); none is committed, and none is a real user's.
+//! All test keys, certificates, and OpenSSL-encrypted fixtures are generated ephemerally at
+//! runtime; no real credentials are committed to the repository.
 
 use rcgen::{CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use rsa::pkcs8::EncodePrivateKey;
@@ -382,6 +381,12 @@ fn the_proxy_uses_its_key_for_no_more_than_the_user_may() {
         key: scratch.private("userkey.pem", key.as_bytes()),
     };
     let made = make::proxy(&source.read("").unwrap(), None, voms_proxy::now(), 3600).unwrap();
+    assert_eq!(
+        made.text.len(),
+        made.text.capacity(),
+        "proxy PEM buffer should not reallocate"
+    );
+    assert!(!format!("{made:?}").contains("BEGIN RSA PRIVATE KEY"));
     let proxy = voms_proxy::pem::blocks(&made.text).remove(0);
     // Key usage, critical, digital signature alone: 7 unused bits of 0x80.
     let wanted = [
@@ -389,6 +394,115 @@ fn the_proxy_uses_its_key_for_no_more_than_the_user_may() {
     ];
     assert!(proxy.der.windows(wanted.len()).any(|w| w == wanted));
     assert!(make::proxy(&source.read("").unwrap(), None, voms_proxy::now(), 0).is_err());
+    assert!(make::proxy(&source.read("").unwrap(), Some(b"not-der"), voms_proxy::now(), 3600).is_err());
+}
+
+#[test]
+fn proxy_security_checks_reject_open_permissions_mismatched_key_and_broken_chain() {
+    let scratch = Scratch::new("security");
+    let (cert_a, key_a) = user();
+    let (_, key_b) = user();
+    let src_a = Source::Pem {
+        certificate: scratch.private("a.pem", cert_a.as_bytes()),
+        key: scratch.private("a.key", key_a.as_bytes()),
+    };
+    let user_a = src_a.read("").unwrap();
+    assert!(!format!("{user_a:?}").contains("key: ["));
+    let now = voms_proxy::now();
+    let made = make::proxy(&user_a, Some(&attributes()), now, 3600).unwrap();
+
+    // 1. World-readable (0o644) and world-writable (0o666) proxy files are rejected as unsafe.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [0o644, 0o666] {
+            let p = scratch.0.join(format!("open_{mode:o}"));
+            make::write(&p, &made.text).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            let creds = Credentials::found(Some(p.to_string_lossy().into()), None, &Places::default());
+            let (st, loaded) = voms_proxy::examine(&creds, now);
+            assert_eq!(st.state, "unsafe", "mode {mode:o}: {}", st.message);
+            assert!(loaded.is_none());
+        }
+        // Symlink at the default ("usual") path is refused.
+        let real = scratch.0.join("real_proxy");
+        make::write(&real, &made.text).unwrap();
+        let link = scratch.0.join("x509up_link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let places = Places {
+            usual_proxy: Some(link.to_string_lossy().into()),
+            ..Places::default()
+        };
+        let creds = Credentials::found(None, None, &places);
+        let (st, loaded) = voms_proxy::examine(&creds, now);
+        assert_eq!(st.state, "unsafe", "{}", st.message);
+        assert!(loaded.is_none());
+    }
+
+    // 2. Mismatched private key in proxy file is rejected as noKey.
+    let blocks = voms_proxy::pem::blocks(&made.text);
+    let mismatched = format!(
+        "{}{}{}",
+        voms_proxy::pem::block("CERTIFICATE", &blocks[0].der),
+        key_b,
+        voms_proxy::pem::block("CERTIFICATE", &blocks[2].der),
+    );
+    let mismatch_path = scratch.private("mismatch", mismatched.as_bytes());
+    let creds = Credentials::found(
+        Some(mismatch_path.to_string_lossy().into()),
+        None,
+        &Places::default(),
+    );
+    let (st, loaded) = voms_proxy::examine(&creds, now);
+    assert_eq!(st.state, "noKey", "{}", st.message);
+    assert!(loaded.is_none());
+
+    // 3. Broken certificate chain (unrelated issuer subject) is rejected as noCertificate.
+    let other_authority_key = KeyPair::generate().unwrap();
+    let mut other_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    other_params
+        .distinguished_name
+        .push(DnType::CommonName, "Someone Else");
+    let other_cert = other_params.self_signed(&other_authority_key).unwrap();
+    let broken_chain = format!(
+        "{}{}{}",
+        voms_proxy::pem::block("CERTIFICATE", &blocks[0].der),
+        voms_proxy::pem::block("RSA PRIVATE KEY", &blocks[1].der),
+        other_cert.pem(),
+    );
+    let broken_path = scratch.private("broken_chain", broken_chain.as_bytes());
+    let creds = Credentials::found(
+        Some(broken_path.to_string_lossy().into()),
+        None,
+        &Places::default(),
+    );
+    let (st, loaded) = voms_proxy::examine(&creds, now);
+    assert_eq!(st.state, "noCertificate", "{}", st.message);
+    assert!(loaded.is_none());
+
+    // 4. Experiment mismatch emits a warning and sets renew = true.
+    let good = scratch.0.join("good_proxy");
+    make::write(&good, &made.text).unwrap();
+    let creds = Credentials::found(Some(good.to_string_lossy().into()), None, &Places::default())
+        .for_experiment(Some("atlas".into()));
+    let (st, loaded) = voms_proxy::examine(&creds, now);
+    assert_eq!(st.state, "valid");
+    assert!(loaded.is_some());
+    assert!(st.renew);
+    assert!(st
+        .warning
+        .as_deref()
+        .is_some_and(|w| w.contains("for cms, not atlas")));
+
+    // Matching experiment produces no warning.
+    let creds = creds.for_experiment(Some("cms".into()));
+    let (st, _) = voms_proxy::examine(&creds, now);
+    assert_eq!(st.state, "valid");
+    assert_eq!(st.warning, None);
+    assert!(!st.renew);
+
+    // 5. Negative UNIX timestamps format cleanly in utc().
+    assert_eq!(voms_proxy::utc(-86400), "1969-12-31T00:00:00Z");
 }
 
 #[test]

@@ -1,1 +1,13 @@
 target/
+python/target/
+dist/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.so
+*.dylib
+*.pyd
+
+# Local GitLab project avatar source & renders
+.avatar/

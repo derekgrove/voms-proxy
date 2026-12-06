@@ -1,76 +1,122 @@
-//! PEM text: base64 blocks between `-----BEGIN …-----` and `-----END …-----` lines (RFC 7468),
-//! with the `Name: value` headers old OpenSSL keys carry (RFC 1421).
+//! PEM encoding and decoding (RFC 7468), including support for legacy RFC 1421 encapsulation
+//! headers (e.g., `Proc-Type`, `DEK-Info`) used by older OpenSSL private keys.
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// One block of PEM text.
+/// A single decoded PEM encapsulation block.
 pub struct Block {
+    /// Encapsulation label appearing between `-----BEGIN ` and `-----`.
     pub label: String,
-    /// Header lines such as `Proc-Type: 4,ENCRYPTED`, as written.
+    /// Raw RFC 1421 header lines (such as `Proc-Type: 4,ENCRYPTED`), if present.
     pub headers: Vec<String>,
+    /// Base64-decoded DER payload.
     pub der: Vec<u8>,
 }
 
 impl Drop for Block {
-    /// A block may hold a private key: its bytes are wiped.
+    /// Zeroizes the decoded payload in case the block contains private key material.
     fn drop(&mut self) {
         crate::wipe(&mut self.der);
     }
 }
 
-/// Decode base64 text, skipping whitespace; None when it is not base64.
+/// Decodes standard Base64 text, ignoring ASCII whitespace. Returns `None` on invalid syntax.
 pub fn decode(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 3 / 4);
-    let (mut bits, mut held, mut ended) = (0_u32, 0_u32, false);
+    let (mut bits, mut held, mut pad) = (0_u32, 0_u32, 0_u32);
+    let mut symbols = 0_usize;
     for &c in text.as_bytes() {
         if c.is_ascii_whitespace() {
             continue;
         }
         if c == b'=' {
-            ended = true;
+            pad += 1;
             continue;
         }
-        if ended {
+        if pad > 0 {
             return None;
         }
         bits = bits << 6 | ALPHABET.iter().position(|&a| a == c)? as u32;
         held += 6;
+        symbols += 1;
         if held >= 8 {
             held -= 8;
             out.push((bits >> held) as u8);
             bits &= (1 << held) - 1;
         }
     }
-    // Six bits left over is a character of its own, which no length of bytes encodes to.
-    (held != 6).then_some(out)
+    // Six bits left over is a single trailing base64 symbol, which cannot encode a valid byte sequence.
+    if held == 6 {
+        return None;
+    }
+    if pad > 0 {
+        let expected_pad = match held {
+            2 => 1,
+            4 => 2,
+            _ => return None,
+        };
+        if pad != expected_pad || !(symbols + pad as usize).is_multiple_of(4) {
+            return None;
+        }
+    }
+    Some(out)
 }
 
-/// Encode bytes as base64 in lines of 64 characters, each ending in a newline.
-pub fn encode(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len() * 4 / 3 + bytes.len() / 48 + 4);
+/// Exact byte length emitted by [`write_block`] for a given label and DER payload length.
+pub(crate) fn block_len(label: &str, der_len: usize) -> usize {
+    let groups = der_len.div_ceil(3);
+    let base64_chars = groups * 4;
+    let newlines = if groups == 0 {
+        1
+    } else {
+        groups.div_ceil(16)
+    };
+    // "-----BEGIN " (11) + label + "-----\n" (6) + body + "-----END " (9) + label + "-----\n" (6)
+    32 + label.len() * 2 + base64_chars + newlines
+}
+
+/// Appends Base64 text (64 characters per line, trailing newline) directly into `out`.
+pub(crate) fn encode_into(out: &mut String, bytes: &[u8]) {
     for (index, chunk) in bytes.chunks(3).enumerate() {
         if index > 0 && index % 16 == 0 {
-            text.push('\n');
+            out.push('\n');
         }
         let n = chunk.iter().fold(0_u32, |n, &b| n << 8 | b as u32) << (8 * (3 - chunk.len()));
         for k in 0..4 {
             let digit = ALPHABET[(n >> (18 - 6 * k) & 63) as usize];
-            text.push(if k <= chunk.len() { digit as char } else { '=' });
+            out.push(if k <= chunk.len() { digit as char } else { '=' });
         }
     }
-    text.push('\n');
+    out.push('\n');
+}
+
+/// Appends one RFC 7468 PEM block directly into `out` without intermediate allocations.
+pub(crate) fn write_block(out: &mut String, label: &str, der: &[u8]) {
+    out.push_str("-----BEGIN ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    encode_into(out, der);
+    out.push_str("-----END ");
+    out.push_str(label);
+    out.push_str("-----\n");
+}
+
+/// Encodes `bytes` as Base64 wrapped at 64 characters per line, terminated with a newline.
+pub fn encode(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 4 / 3 + bytes.len() / 48 + 4);
+    encode_into(&mut text, bytes);
     text
 }
 
-/// Write bytes as one PEM block.
+/// Formats DER-encoded bytes as an RFC 7468 PEM block with the specified `label`.
 pub fn block(label: &str, der: &[u8]) -> String {
-    format!(
-        "-----BEGIN {label}-----\n{}-----END {label}-----\n",
-        encode(der)
-    )
+    let mut out = String::with_capacity(block_len(label, der.len()));
+    write_block(&mut out, label, der);
+    out
 }
 
-/// Every PEM block in some text, in order; a block that is not base64 is left out.
+/// Extracts all validly Base64-encoded PEM blocks from `text` in order of appearance.
+/// Blocks missing a matching `-----END ...-----` delimiter or failing Base64 decoding are skipped.
 pub fn blocks(text: &str) -> Vec<Block> {
     let mut found = Vec::new();
     let mut lines = text.lines();
@@ -80,20 +126,22 @@ pub fn blocks(text: &str) -> Vec<Block> {
             continue;
         };
         let end = format!("-----END {label}-----");
-        // Room for the whole text, so that the base64 of a key is never moved, and is wiped.
+        // Pre-allocate to avoid reallocating key Base64 text before it is zeroized.
         let (mut headers, mut body) = (Vec::new(), String::with_capacity(text.len()));
+        let mut closed = false;
         for line in lines.by_ref() {
             let line = line.trim();
             if line == end {
+                closed = true;
                 break;
             }
-            if line.contains(':') {
+            if body.is_empty() && line.contains(':') {
                 headers.push(line.to_owned());
             } else {
                 body.push_str(line);
             }
         }
-        let der = decode(&body);
+        let der = closed.then(|| decode(&body)).flatten();
         crate::wipe(&mut body.into_bytes());
         if let Some(der) = der {
             let label = label.to_owned();
@@ -126,10 +174,27 @@ mod tests {
             decode("TWFuT").is_none(),
             "cut off part way through a group"
         );
+        assert!(decode("====").is_none(), "padding with no data");
+        assert!(decode("TWFu=").is_none(), "unexpected trailing padding");
         assert_eq!(
             encode(&[0; 48]).lines().map(str::len).collect::<Vec<_>>(),
             [64]
         );
+        for length in 0..200 {
+            let bytes = vec![0x5a_u8; length];
+            let rendered = block("CERTIFICATE", &bytes);
+            assert_eq!(
+                rendered.len(),
+                block_len("CERTIFICATE", length),
+                "exact block_len for {length} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_pem_block_without_end_delimiter_is_skipped() {
+        let truncated = "-----BEGIN CERTIFICATE-----\nTWFu\n";
+        assert!(blocks(truncated).is_empty());
     }
 
     #[test]

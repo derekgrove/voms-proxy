@@ -1,44 +1,46 @@
-//! Read the few facts of an X.509 certificate a proxy's status shows: who it names, who issued
-//! it, when it is valid, whether it is a proxy certificate, and which VOMS attributes it holds.
+//! Minimal bounds-checked ASN.1 DER parser and encoder for X.509 certificates, RFC 3820 proxy
+//! extensions, and VOMS Attribute Certificates.
 //!
-//! Written from the structure in RFC 5280 section 4.1, the proxy extension of RFC 3820, the
-//! attribute certificate of RFC 5755 section 4.1, and the VOMS attribute certificate format
-//! (GFD-I.182, sections 3.4.1 and 4.1); nothing here decides trust, and no certificate or VOMS
-//! library was read or copied. `rustls` cannot be asked: it refuses a proxy certificate for
-//! its critical extension.
-//! Documentation: <https://www.rfc-editor.org/rfc/rfc5280#section-4.1>;
-//! <https://www.rfc-editor.org/rfc/rfc3820#section-3.8>;
-//! <https://www.rfc-editor.org/rfc/rfc5755#section-4.1>;
-//! <https://www.ogf.org/documents/GFD.182.pdf>
-//! Limits: the signature of the VOMS server on the attributes is not checked, so what is read
-//! is what the proxy claims and is for telling the user, never for granting anything.
-//! The bytes come from a file another program wrote, so every step is bounds-checked and a
-//! certificate that is not understood is reported as such, never guessed at.
+//! Parses the subset of certificate fields required for proxy status inspection and proxy
+//! construction—subject and issuer Distinguished Names, validity intervals, proxy extensions,
+//! `KeyUsage`, and embedded VOMS Attribute Certificates—according to:
+//!
+//! - RFC 5280 Section 4.1 (X.509 v3 certificate structure): <https://www.rfc-editor.org/rfc/rfc5280#section-4.1>
+//! - RFC 3820 Section 3.8 (`ProxyCertInfo` extension): <https://www.rfc-editor.org/rfc/rfc3820#section-3.8>
+//! - RFC 5755 Section 4.1 (Attribute Certificate structure): <https://www.rfc-editor.org/rfc/rfc5755#section-4.1>
+//! - OGF GFD-I.182 Sections 3.4.1 and 4.1 (VOMS AC extension): <https://www.ogf.org/documents/GFD.182.pdf>
+//!
+//! A dedicated parser is used because `rustls` rejects RFC 3820 proxy certificates due to their
+//! critical `ProxyCertInfo` extension. No trust decisions are performed here, and VOMS Attribute
+//! Certificate signatures are not verified; parsed fields are strictly informational.
 
-/// What a status reads from one certificate.
+/// Metadata extracted from a single DER-encoded X.509 certificate.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Certificate {
-    /// The subject, as grid tools write it: `/DC=ch/DC=cern/CN=someone`.
+    /// Subject Distinguished Name in slash-delimited OpenSSL compatibility format (e.g., `/DC=ch/DC=cern/CN=someone`).
     pub subject: String,
+    /// Issuer Distinguished Name in slash-delimited OpenSSL compatibility format.
     pub issuer: String,
-    /// Seconds since 1970.
+    /// Certificate `NotBefore` timestamp in seconds since the UNIX epoch.
     pub not_before: i64,
+    /// Certificate `NotAfter` timestamp in seconds since the UNIX epoch.
     pub not_after: i64,
-    /// Whether it carries the proxy extension, or is named as a legacy proxy.
+    /// `true` if the certificate carries an RFC 3820 or pre-RFC proxy extension or legacy proxy CN.
     pub proxy: bool,
-    /// None when the certificate carries no VOMS attributes that could be read.
+    /// Parsed VOMS attributes from the first Attribute Certificate in the VOMS extension, if valid.
     pub attributes: Option<Attributes>,
 }
 
-/// The VOMS attributes a proxy certificate carries.
+/// VOMS group/role attributes and validity interval extracted from an embedded Attribute Certificate.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Attributes {
-    /// The virtual organisation, e.g. `cms`.
+    /// Virtual Organisation name derived from the leading FQAN component (e.g., `"cms"`).
     pub organisation: String,
-    /// Every attribute as written, e.g. `/cms/Role=NULL/Capability=NULL`.
+    /// Fully Qualified Attribute Names (FQANs) carried by the Attribute Certificate (e.g., `"/cms/Role=NULL/Capability=NULL"`).
     pub names: Vec<String>,
-    /// Seconds since 1970.
+    /// Attribute Certificate `notBeforeTime` in seconds since the UNIX epoch.
     pub not_before: i64,
+    /// Attribute Certificate `notAfterTime` in seconds since the UNIX epoch.
     pub not_after: i64,
 }
 
@@ -49,21 +51,21 @@ pub(crate) const INTEGER: u8 = 0x02;
 pub(crate) const OCTETS: u8 = 0x04;
 pub(crate) const BOOLEAN: u8 = 0x01;
 pub(crate) const GENERALIZED_TIME: u8 = 0x18;
-/// The extension holding VOMS attribute certificates: 1.3.6.1.4.1.8005.100.100.5.
+/// VOMS Attribute Certificate list extension OID (`1.3.6.1.4.1.8005.100.100.5`).
 pub(crate) const VOMS: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xbe, 0x45, 0x64, 0x64, 0x05];
-/// The attribute holding a VOMS member's groups and roles: 1.3.6.1.4.1.8005.100.100.4.
+/// VOMS FQAN attribute OID (`1.3.6.1.4.1.8005.100.100.4`).
 const NAMES: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xbe, 0x45, 0x64, 0x64, 0x04];
-/// The longest organisation name and attribute shown, and the most attributes kept.
+/// Upper bounds on parsed VO name length, FQAN length, and FQAN count.
 const LONGEST_ORGANISATION: usize = 128;
 const LONGEST_NAME: usize = 512;
 const MOST_NAMES: usize = 256;
-/// The proxy extension of RFC 3820, and the one of the draft before it.
+/// RFC 3820 `ProxyCertInfo` OID (`1.3.6.1.5.5.7.1.14`) and pre-RFC Globus proxy OID (`1.3.6.1.4.1.3536.1.222`).
 pub(crate) const PROXY: [&[u8]; 2] = [
     &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x0e],
     &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x9b, 0x50, 0x01, 0x81, 0x5e],
 ];
 
-/// Split the first value off some bytes: its tag, its contents, and what follows it.
+/// Parses one definite-length ASN.1 TLV element, returning `(tag, value, remaining_bytes)`.
 pub(crate) fn item(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (&tag, rest) = bytes.split_first()?;
     let (&first, rest) = rest.split_first()?;
@@ -87,13 +89,13 @@ pub(crate) fn item(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     Some((tag, contents, rest))
 }
 
-/// Take the next value when it has the tag wanted.
+/// Parses one ASN.1 TLV element, succeeding only if its tag equals `tag`.
 pub(crate) fn expect(bytes: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
     let (found, contents, rest) = item(bytes)?;
     (found == tag).then_some((contents, rest))
 }
 
-/// The short name of an attribute a subject is written with, or its numbers.
+/// Maps a DER-encoded attribute type OID to its short X.500 name or dotted-decimal string.
 fn attribute(oid: &[u8]) -> String {
     let known = match oid {
         [0x55, 0x04, 0x03] => "CN",
@@ -130,7 +132,7 @@ fn attribute(oid: &[u8]) -> String {
     written.join(".")
 }
 
-/// Read a name's text, leaving out anything that is not a visible character.
+/// Decodes an ASN.1 string value (`BMPString` as UTF-16BE, others as lossy UTF-8) and strips control characters.
 fn text(tag: u8, contents: &[u8]) -> String {
     let read: String = if tag == 0x1e {
         let units = contents
@@ -145,7 +147,7 @@ fn text(tag: u8, contents: &[u8]) -> String {
     read.chars().filter(|found| !found.is_control()).collect()
 }
 
-/// Write a name the way grid tools do, one `/KEY=value` for each part in order.
+/// Formats an ASN.1 `Name` (`SEQUENCE OF RelativeDistinguishedName`) in slash-delimited grid format.
 fn name(mut parts: &[u8]) -> Option<String> {
     let mut written = String::new();
     while !parts.is_empty() {
@@ -162,7 +164,106 @@ fn name(mut parts: &[u8]) -> Option<String> {
     Some(written)
 }
 
-/// Days from 1970 to a date of the calendar in use.
+/// Maximum ASN.1 nesting depth accepted by [`ber_to_der`].
+const MAX_BER_DEPTH: usize = 32;
+
+/// Normalizes a BER-encoded ASN.1 structure (including indefinite-length elements and constructed
+/// `OCTET STRING`s commonly emitted in PKCS #12 files) into definite-length DER.
+pub(crate) fn ber_to_der(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (der, rest) = normalize_ber(bytes, 0)?;
+    rest.is_empty().then_some(der)
+}
+
+fn normalize_ber(bytes: &[u8], depth: usize) -> Option<(Vec<u8>, &[u8])> {
+    if depth > MAX_BER_DEPTH {
+        return None;
+    }
+    let (&tag, rest) = bytes.split_first()?;
+    // High-tag-number form is not used in X.509 or PKCS #12.
+    if tag & 0x1f == 0x1f {
+        return None;
+    }
+    let (&first, rest) = rest.split_first()?;
+    let constructed = tag & 0x20 != 0;
+    if first == 0x80 {
+        if !constructed {
+            return None;
+        }
+        let mut cursor = rest;
+        let mut inner = Vec::new();
+        loop {
+            if let Some(after) = cursor.strip_prefix(&[0x00, 0x00]) {
+                return Some((finish_ber_constructed(tag, &inner)?, after));
+            }
+            let (child, next) = normalize_ber(cursor, depth + 1)?;
+            inner.extend_from_slice(&child);
+            cursor = next;
+        }
+    }
+    let (length, rest) = if first < 0x80 {
+        (first as usize, rest)
+    } else {
+        let count = (first & 0x7f) as usize;
+        if count > 4 || rest.len() < count {
+            return None;
+        }
+        let (digits, rest) = rest.split_at(count);
+        let length = digits
+            .iter()
+            .fold(0_usize, |sum, digit| sum << 8 | *digit as usize);
+        (length, rest)
+    };
+    if rest.len() < length {
+        return None;
+    }
+    let (contents, after) = rest.split_at(length);
+    if !constructed {
+        return Some((wrap(tag, contents), after));
+    }
+    let mut cursor = contents;
+    let mut inner = Vec::with_capacity(contents.len());
+    while !cursor.is_empty() {
+        let (child, next) = normalize_ber(cursor, depth + 1)?;
+        inner.extend_from_slice(&child);
+        cursor = next;
+    }
+    Some((finish_ber_constructed(tag, &inner)?, after))
+}
+
+/// Converts a constructed `OCTET STRING` (`0x24`) into a primitive `OCTET STRING` (`0x04`);
+/// all other constructed elements are wrapped with their original tag.
+fn finish_ber_constructed(tag: u8, children: &[u8]) -> Option<Vec<u8>> {
+    if tag == 0x24 {
+        let mut flat = Vec::new();
+        let mut cursor = children;
+        while !cursor.is_empty() {
+            let (chunk, next) = expect(cursor, OCTETS)?;
+            flat.extend_from_slice(chunk);
+            cursor = next;
+        }
+        Some(wrap(OCTETS, &flat))
+    } else {
+        Some(wrap(tag, children))
+    }
+}
+
+/// Number of days in a calendar month under the proleptic Gregorian calendar.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Computes the number of days from the UNIX epoch (1970-01-01) to a proleptic Gregorian date.
 fn days(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);
@@ -171,7 +272,8 @@ fn days(year: i64, month: i64, day: i64) -> i64 {
     era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
 }
 
-/// Read a time written as `YYMMDDHHMMSSZ` or `YYYYMMDDHHMMSSZ`, as seconds since 1970.
+/// Parses a DER `UTCTime` (`0x17`, `YYMMDDHHMMSSZ`) or `GeneralizedTime` (`0x18`, `YYYYMMDDHHMMSSZ`)
+/// into seconds since the UNIX epoch.
 pub(crate) fn time(tag: u8, contents: &[u8]) -> Option<i64> {
     let digits = contents.strip_suffix(b"Z")?;
     if !digits.iter().all(u8::is_ascii_digit) {
@@ -198,13 +300,19 @@ pub(crate) fn time(tag: u8, contents: &[u8]) -> Option<i64> {
     };
     let (month, day) = (number(at, 2)?, number(at + 2, 2)?);
     let (hour, minute, second) = (number(at + 4, 2)?, number(at + 6, 2)?, number(at + 8, 2)?);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
+    if !(1..=12).contains(&month)
+        || day < 1
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
         return None;
     }
-    Some(days(year, month, day) * 86400 + hour * 3600 + minute * 60 + second.min(60))
+    Some(days(year, month, day) * 86400 + hour * 3600 + minute * 60 + second)
 }
 
-/// List a certificate's extensions, each as its name and what follows the name.
+/// Extracts `(oid_bytes, remaining_extension_fields)` pairs from an X.509 v3 `[3] Extensions` block.
 fn extensions(mut fields: &[u8]) -> Vec<(&[u8], &[u8])> {
     let mut found = Vec::new();
     while let Some((tag, contents, rest)) = item(fields) {
@@ -223,8 +331,10 @@ fn extensions(mut fields: &[u8]) -> Vec<(&[u8], &[u8])> {
     found
 }
 
-/// Take the organisation an attribute begins with, when it is written as organisations are:
-/// letters, digits, `.`, `-` and `_`, beginning with a letter or digit, and of a sane length.
+/// Extracts and validates the leading Virtual Organisation identifier from a VOMS FQAN.
+///
+/// Requires a leading `/`, an initial ASCII alphanumeric character, only `[A-Za-z0-9._-]`, and
+/// length at most `LONGEST_ORGANISATION`.
 fn organisation(name: &[u8]) -> Option<String> {
     let first = name
         .strip_prefix(b"/")?
@@ -237,9 +347,7 @@ fn organisation(name: &[u8]) -> Option<String> {
     sound.then(|| String::from_utf8_lossy(first).into_owned())
 }
 
-/// Collect the groups and roles from an attribute certificate's attributes, as raw bytes.
-/// Each attribute is a name and a set of values; a value of the VOMS attribute is an optional
-/// authority followed by the list of names (IetfAttrSyntax).
+/// Extracts raw FQAN octet strings from the `IetfAttrSyntax` values of VOMS attributes (`NAMES`).
 fn names(mut attributes: &[u8]) -> Option<Vec<&[u8]>> {
     let mut found = Vec::new();
     while !attributes.is_empty() {
@@ -269,10 +377,10 @@ fn names(mut attributes: &[u8]) -> Option<Vec<&[u8]>> {
     Some(found)
 }
 
-/// Read the VOMS attributes from what follows the name of the extension that holds them: an
-/// optional criticality, then an OCTET STRING holding a list of lists of attribute
-/// certificates. Only the first attribute certificate is read: it is the user's default
-/// organisation, and the one a reader that takes a single one must take (GFD-I.182 4.1.2).
+/// Parses VOMS attributes from the remainder of a VOMS extension `SEQUENCE` (after its OID).
+///
+/// Per OGF GFD-I.182 Section 4.1.2, only the first Attribute Certificate in the `ACSeq` list is
+/// evaluated, corresponding to the user's primary Virtual Organisation.
 fn attributes(after: &[u8]) -> Option<Attributes> {
     let after = match item(after)? {
         (BOOLEAN, _, rest) => rest,
@@ -305,7 +413,8 @@ fn attributes(after: &[u8]) -> Option<Attributes> {
     })
 }
 
-/// Read one certificate's subject, issuer, and validity from its DER bytes.
+/// Parses the subject, issuer, validity interval, proxy indicator, and VOMS attributes of a
+/// DER-encoded X.509 certificate. Returns `None` if the structure is malformed or unsupported.
 pub fn read(der: &[u8]) -> Option<Certificate> {
     let (certificate, _) = expect(der, SEQUENCE)?;
     let (mut fields, _) = expect(certificate, SEQUENCE)?;
@@ -335,12 +444,12 @@ pub fn read(der: &[u8]) -> Option<Certificate> {
     })
 }
 
-/// Whether some bytes are exactly one SEQUENCE.
+/// Returns `true` if `bytes` encodes exactly one complete DER `SEQUENCE` with no trailing data.
 pub fn whole(bytes: &[u8]) -> bool {
     matches!(item(bytes), Some((SEQUENCE, _, [])))
 }
 
-/// Write one value: its tag, its length, and its contents.
+/// Encodes `contents` as a definite-length DER TLV element with tag `tag`.
 pub(crate) fn wrap(tag: u8, contents: &[u8]) -> Vec<u8> {
     let length = contents.len().to_be_bytes();
     let digits = &length[length.iter().position(|&b| b != 0).unwrap_or(length.len())..];
@@ -356,29 +465,34 @@ pub(crate) fn wrap(tag: u8, contents: &[u8]) -> Vec<u8> {
     out
 }
 
-/// What a proxy is made from in the certificate it is made from, as the certificate holds it.
+/// Raw DER slices extracted from an issuer certificate for constructing a proxy certificate.
 pub(crate) struct Parts<'a> {
-    /// The subject, its tag and length included.
+    /// Complete DER-encoded `subject` `SEQUENCE` (including tag and length).
     pub subject: &'a [u8],
+    /// Issuer `NotBefore` timestamp in seconds since the UNIX epoch.
+    pub not_before: i64,
+    /// Issuer `NotAfter` timestamp in seconds since the UNIX epoch.
     pub not_after: i64,
-    /// The public key: the contents of the key's bit string (for RSA, an RSAPublicKey).
+    /// Complete DER-encoded `SubjectPublicKeyInfo` `SEQUENCE` (including tag and length).
+    pub spki: &'a [u8],
+    /// Contents of the `SubjectPublicKeyInfo` `BIT STRING` (excluding the leading unused-bits octet).
     pub public: &'a [u8],
-    /// The contents of the signature algorithm's identifier.
+    /// OID content bytes of `tbsCertificate.signature`.
     pub algorithm: &'a [u8],
-    /// The first byte of the key usage bits, when the certificate states them.
+    /// First octet of the issuer's `KeyUsage` bit string, if present.
     pub uses: Option<u8>,
 }
 
-/// The identifier of an RSA key, rsaEncryption with no parameters.
+/// Returns the DER-encoded `AlgorithmIdentifier` for `rsaEncryption` (`1.2.840.113549.1.1.1`) with `NULL` parameters.
 pub(crate) fn rsa() -> Vec<u8> {
     const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
     wrap(SEQUENCE, &[wrap(OBJECT, RSA), vec![0x05, 0]].concat())
 }
 
-/// The key usage extension, 2.5.29.15.
+/// X.509 `KeyUsage` extension OID (`2.5.29.15`).
 pub(crate) const KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
 
-/// The first byte of a key usage extension's bits, from what follows its name.
+/// Parses the first octet of a `KeyUsage` `BIT STRING` from the remainder of its extension `SEQUENCE`.
 fn uses(after: &[u8]) -> Option<u8> {
     let after = match item(after) {
         Some((BOOLEAN, _, rest)) => rest,
@@ -386,10 +500,14 @@ fn uses(after: &[u8]) -> Option<u8> {
     };
     let (value, _) = expect(after, OCTETS)?;
     let (bits, _) = expect(value, 0x03)?;
-    Some(bits.get(1).copied().unwrap_or(0))
+    let (&unused, body) = bits.split_first()?;
+    if unused > 7 {
+        return None;
+    }
+    Some(body.first().copied().unwrap_or(0))
 }
 
-/// Read the parts a proxy is made from out of a certificate's DER bytes.
+/// Extracts the raw certificate fields required by [`crate::make::proxy`] and key matching from DER-encoded bytes.
 pub(crate) fn parts(der: &[u8]) -> Option<Parts<'_>> {
     let (certificate, _) = expect(der, SEQUENCE)?;
     let (mut fields, _) = expect(certificate, SEQUENCE)?;
@@ -403,15 +521,17 @@ pub(crate) fn parts(der: &[u8]) -> Option<Parts<'_>> {
     let (validity, fields) = expect(fields, SEQUENCE)?;
     let (_, after) = expect(fields, SEQUENCE)?;
     let subject = &fields[..fields.len() - after.len()];
-    let (_, _, validity) = item(validity)?;
-    let (tag, until, _) = item(validity)?;
-    let (key, _) = expect(after, SEQUENCE)?;
+    let (from_tag, from, validity) = item(validity)?;
+    let (until_tag, until, _) = item(validity)?;
+    let (key, after_spki) = expect(after, SEQUENCE)?;
+    let spki = &after[..after.len() - after_spki.len()];
     let (_, key) = expect(key, SEQUENCE)?;
     let (bits, _) = expect(key, 0x03)?;
     let (0, public) = bits.split_first()? else {
         return None;
     };
-    let not_after = time(tag, until)?;
+    let not_before = time(from_tag, from)?;
+    let not_after = time(until_tag, until)?;
     let held = extensions(after);
     let uses = held
         .iter()
@@ -419,7 +539,9 @@ pub(crate) fn parts(der: &[u8]) -> Option<Parts<'_>> {
         .and_then(|(_, after)| uses(after));
     Some(Parts {
         subject,
+        not_before,
         not_after,
+        spki,
         public,
         algorithm,
         uses,
@@ -677,5 +799,38 @@ mod tests {
         assert!(read(&[0x30, 0x84, 0xff, 0xff, 0xff, 0xff]).is_none());
         assert!(time(0x17, b"261301000000Z").is_none());
         assert!(time(0x17, b"2601010000Z").is_none());
+        assert!(time(0x17, b"260101000099Z").is_none(), "second > 60");
+        assert!(time(0x17, b"250229000000Z").is_none(), "non-leap Feb 29");
+        assert!(time(0x17, b"260431000000Z").is_none(), "Apr 31");
+        assert!(time(0x17, b"240229000000Z").is_some(), "leap Feb 29");
+    }
+
+    #[test]
+    fn ber_indefinite_length_and_constructed_octets_normalize_to_der() {
+        // Indefinite-length SEQUENCE containing an indefinite-length constructed OCTET STRING
+        // made of two primitive OCTET STRING chunks ("ab" and "cd").
+        let ber = [
+            0x30, 0x80, // SEQUENCE (indefinite)
+            0x24, 0x80, // constructed OCTET STRING (indefinite)
+            0x04, 0x02, b'a', b'b', // chunk 1
+            0x04, 0x02, b'c', b'd', // chunk 2
+            0x00, 0x00, // EOC for OCTET STRING
+            0x02, 0x01, 0x03, // INTEGER 3
+            0x00, 0x00, // EOC for SEQUENCE
+        ];
+        let der = ber_to_der(&ber).unwrap();
+        let expected = wrap(SEQUENCE, &[wrap(OCTETS, b"abcd"), wrap(INTEGER, &[3])].concat());
+        assert_eq!(der, expected);
+        // Unterminated indefinite-length SEQUENCE is rejected.
+        assert!(ber_to_der(&[0x30, 0x80, 0x02, 0x01, 0x01]).is_none());
+        // Excessive nesting depth is rejected without stack overflow.
+        let mut deep = Vec::new();
+        for _ in 0..40 {
+            deep.extend_from_slice(&[0x30, 0x80]);
+        }
+        for _ in 0..40 {
+            deep.extend_from_slice(&[0x00, 0x00]);
+        }
+        assert!(ber_to_der(&deep).is_none());
     }
 }
