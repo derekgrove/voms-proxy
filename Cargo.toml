@@ -1,6 +1,6 @@
 [package]
 name = "voms-proxy"
-version = "0.2.0"
+version = "0.2.1"
 description = "Pure-Rust library for discovering, inspecting, and generating RFC 3820 X.509 proxy certificates with VOMS attribute extensions"
 keywords = ["voms", "grid", "x509", "proxy", "wlcg"]
 categories = ["science", "authentication", "cryptography"]

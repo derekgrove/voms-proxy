@@ -51,7 +51,7 @@ def _generate_user_pem(tmpdir: Path, passphrase: str | None = None) -> tuple[Pat
 
 class TestVomsProxyPython(unittest.TestCase):
     def test_version_and_servers(self) -> None:
-        self.assertEqual(voms_proxy.__version__, "0.2.0")
+        self.assertEqual(voms_proxy.__version__, "0.2.1")
         servers = voms_proxy.known_servers()
         self.assertEqual(servers["cms"], "voms-cms-auth.cern.ch")
         self.assertIn("atlas", servers)

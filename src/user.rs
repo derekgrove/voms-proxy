@@ -188,7 +188,7 @@ impl Source {
             1 => Ok(Source::P12(bundles.remove(0))),
             0 => Err(format!(
                 "No grid certificate was found: {shown} holds neither usercert.pem with userkey.pem \
-                 nor a .p12 file. Get a certificate from your certificate authority (for CMS, the \
+                 nor a .p12 file. Get a certificate from your certificate authority (for example, the \
                  CERN CA at https://ca.cern.ch), save it in {shown}, and run chmod 600 on it."
             )),
             _ => Err(format!(

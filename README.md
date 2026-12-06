@@ -1,43 +1,85 @@
 # voms-proxy
 
-`voms-proxy` is a standalone library and command-line utility—implemented in Rust with native Python bindings—for discovering, inspecting, and generating X.509 proxy certificates with Virtual Organization Membership Service (VOMS) attribute extensions for the Worldwide LHC Computing Grid (WLCG) and compatible grid infrastructures. It is implemented directly from published IETF RFCs, the Open Grid Forum (OGF) VOMS specification, and the INDIGO IAM VOMS Attribute Authority REST protocol, without runtime or build-time dependencies on Globus, VOMS-clients, Java, or OpenSSL.
+`voms-proxy` is a standalone library and command-line utility—implemented in Rust with native Python bindings—for discovering, inspecting, and generating RFC 3820 X.509 proxy certificates with Virtual Organization Membership Service (VOMS) attribute extensions for the Worldwide LHC Computing Grid (WLCG) and compatible grid infrastructures. It is implemented directly from published IETF RFCs, the Open Grid Forum (OGF) VOMS specification, and the INDIGO IAM VOMS Attribute Authority REST protocol, requiring no Globus, VOMS-clients, Java, OpenSSL, or local `/etc/grid-security/certificates` installation (CERN and IGTF trust roots are bundled via `grid-trust`).
 
-## Capabilities
+## Quick Start
 
-Both the Rust crate and the Python package expose four operations corresponding to standard grid proxy workflows:
+### 1. Install your grid certificate
 
-1. **Proxy discovery and inspection**: Locates an existing proxy certificate according to standard grid precedence—an explicitly configured path, the `X509_USER_PROXY` environment variable, or `/tmp/x509up_u<euid>` on Unix—enforces ownership, regular-file, and restrictive permission (`0600`) checks via single-open descriptor inspection, validates certificate-chain linkage and leaf key correspondence, parses embedded VOMS Attribute Certificates (ACs), and reports validity windows, end-entity identity, and Virtual Organisation (VO) membership.
-2. **End-entity credential loading**: Locates and decrypts the user's X.509 end-entity certificate and RSA private key from either a PEM pair (`usercert.pem` / `userkey.pem`) or a PKCS #12 bundle (`.p12`, supporting both DER and indefinite-length BER encodings), implementing PBES2 (PBKDF2 with HMAC-SHA1/256/384/512 and AES-CBC or 3DES-CBC) and PKCS #12 PBE (SHA-1 with 2-key or 3-key 3DES-CBC).
-3. **VOMS attribute retrieval**: Requests a signed VOMS Attribute Certificate over mutually authenticated TLS from an INDIGO IAM VOMS Attribute Authority (`/generate-ac`), with built-in hostnames for LHC VOs (`alice`, `atlas`, `cms`, `lhcb`) and explicit support for arbitrary VOMS-AA `host[:port]` endpoints and FQANs/roles.
-4. **Proxy generation and persistence**: Generates a fresh 2048-bit RSA key pair, constructs and signs an RFC 3820 proxy certificate (with `KeyUsage`, `BasicConstraints`, `ProxyCertInfo` set to `id-ppl-inheritAll`, and an optional VOMS extension), and writes the resulting proxy bundle atomically with mode `0600` on Unix.
+Obtain a personal X.509 grid certificate (`.p12`) from your Certification Authority (for example, the CERN CA at <https://ca.cern.ch> or your national IGTF CA) and link it to your experiment's INDIGO IAM account.
 
-## Python Installation and Usage
+`voms-proxy` reads PKCS #12 (`.p12`) bundles directly—no manual OpenSSL conversion is required for modern bundles:
 
-Install from PyPI:
+```bash
+mkdir -p ~/.globus
+mv ~/Downloads/myCertificate.p12 ~/.globus/usercred.p12
+chmod 600 ~/.globus/usercred.p12
+```
+
+If you prefer separate PEM files (or if your `.p12` uses legacy RC2 encryption), split it into `usercert.pem` and `userkey.pem` instead:
+
+```bash
+mkdir -p ~/.globus
+openssl pkcs12 -in myCertificate.p12 -clcerts -nokeys -out ~/.globus/usercert.pem
+openssl pkcs12 -in myCertificate.p12 -nocerts -out ~/.globus/userkey.pem
+chmod 644 ~/.globus/usercert.pem
+chmod 600 ~/.globus/userkey.pem
+# With OpenSSL 3 and an older RC2-encrypted .p12, add -legacy to both commands.
+```
+
+### 2. Install `voms-proxy`
 
 ```bash
 pip install voms-proxy
 ```
 
-### Command-Line Interface
+### 3. Initialize and inspect a proxy
 
 ```bash
-# Inspect an existing proxy (human-readable or JSON)
-voms-proxy info
-voms-proxy info --vo cms --json
-
-# Create a 192-hour CMS proxy (prompts for passphrase on TTY without echo)
+# Create a 192-hour proxy (replace `cms` with `atlas`, `lhcb`, or `alice`)
 voms-proxy init --voms cms --hours 192
 
-# Request a specific role or custom INDIGO IAM VOMS-AA server
-voms-proxy init --voms cms:/cms/Role=production --valid 24:00
-voms-proxy init --server voms-atlas-auth.cern.ch --fqan /atlas --hours 12
+# Inspect proxy status, identity, VO attributes, and remaining lifetime
+voms-proxy info
+```
+
+By default, `voms-proxy init` writes the proxy atomically with mode `0600` to `$X509_USER_PROXY` if set, or `/tmp/x509up_u<uid>` on Unix—the standard location read automatically by XRootD, `uproot`/`fsspec-xrootd`, Rucio, CRAB, FTS, and other WLCG tools.
+
+### Common CLI options
+
+```bash
+# Request a specific group or role
+voms-proxy init --voms atlas:/atlas/Role=production --valid 24:00
+
+# Query any INDIGO IAM VOMS-AA server directly (for other VOs)
+voms-proxy init --server voms.example.org:443 --fqan /myvo --hours 12
+
+# Create a plain RFC 3820 proxy without VOMS attributes
+voms-proxy init --no-voms
+
+# Machine-readable status or scriptable exit codes
+voms-proxy info --vo cms --json
+voms-proxy info --exists
+voms-proxy info --timeleft
 
 # List built-in VO server mappings
 voms-proxy servers
 ```
 
-### Python Library
+## Supported Experiments and Virtual Organisations
+
+Built-in INDIGO IAM VOMS-AA hostnames (HTTPS on port 443) are included for all four LHC collaborations:
+
+| VO | Built-in VOMS-AA Host | Notes |
+|---|---|---|
+| `cms` | `voms-cms-auth.cern.ch` | Standard X.509/VOMS workflow (XRootD, CRAB, Rucio, EOS, FTS). |
+| `atlas` | `voms-atlas-auth.cern.ch` | Standard X.509/VOMS workflow (Rucio, PanDA, FTS, grid storage). |
+| `lhcb` | `voms-lhcb-auth.cern.ch` | Standard X.509/VOMS workflow (DIRAC, Rucio, EOS, grid storage). |
+| `alice` | `voms-alice-auth.cern.ch` | WLCG VOMS/FTS/XRootD workflows; note that standard ALICE JAliEn user sessions (`alien.py`) authenticate via JAliEn tokens directly from `~/.globus` rather than VOMS proxies. |
+
+Other VOs using an INDIGO IAM VOMS Attribute Authority can pass `--server HOST[:PORT] --fqan /<vo>` (or `fetch_attributes_from` in Python / `server::attributes_from` in Rust). Where experiments have transitioned specific workflows to WLCG OAuth2/OIDC JWT tokens (`oidc-agent` / `htgettoken`), those token flows remain separate from X.509 VOMS proxies.
+
+## Python Library
 
 ```python
 import voms_proxy
@@ -99,6 +141,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - **Cryptographic primitives**: Ephemeral 2048-bit RSA proxy keys are generated using the `rsa` crate with OS entropy (`getrandom`); all private-key signing and PBKDF2/SHA-1 derivations are performed with `ring`. Only RSA end-entity keys of at least 2048 bits are supported.
 - **Memory zeroization**: Sensitive buffers owned directly by the Rust library (`user::Passphrase`, `user::User`, `pem::Block`, `make::Made`, raw proxy/credential file reads, and intermediate key-derivation buffers) are zeroized on drop via `zeroize`, and `make::proxy` pre-allocates exact PEM capacity to avoid reallocating key bytes. In Python, `User` and `MadeProxy.write(...)` keep private keys inside zeroizing Rust memory without copying them into Python strings; buffers managed by external layers (`rustls`, `stdin`, or explicit Python `str` copies such as `MadeProxy.text` and `read_passphrase()`) are outside this guarantee.
+- **File security**: On Unix, proxy inspection verifies regular-file type, ownership (`geteuid`), and restrictive permissions (`mode & 0o077 == 0`) via single-open descriptor inspection, rejecting overly permissive or tampered files as `"unsafe"`.
 - **VOMS signature verification**: Embedded VOMS Attribute Certificates are parsed for client-side status reporting only. Cryptographic verification of the Attribute Authority's signature is intentionally deferred to the receiving storage or compute endpoint.
 - **Legacy formats**: Legacy PEM encryption headers (`Proc-Type: 4,ENCRYPTED`) and PKCS #12 archives encrypted with RC2 or RC4 are rejected; error diagnostics include the `openssl` conversion commands. PKCS #12 `macData` integrity tags are not separately verified beyond decryption and RSA key-certificate public-key matching.
 - **Independent implementation**: This project is an independent clean-room implementation from public standards and is not an official WLCG, INFN, or Globus `voms-clients` release.
@@ -120,4 +163,4 @@ This implementation follows the published standards below:
 
 ## License
 
-Released under the MIT License; see [LICENSE](LICENSE). Source repository: <https://gitlab.cern.ch/dgrove/voms-proxy>.
+Released under the MIT License; see [LICENSE](LICENSE). Source repositories: <https://github.com/derekgrove/voms-proxy> and <https://gitlab.cern.ch/dgrove/voms-proxy>.

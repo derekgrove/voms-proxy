@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "voms-proxy"
-version = "0.2.0"
+version = "0.2.1"
 description = "Library and CLI for discovering, inspecting, and generating RFC 3820 X.509 grid proxy certificates with VOMS attribute extensions"
 readme = "README.md"
 requires-python = ">=3.9"
